@@ -97,50 +97,6 @@ enum PairingProblem: Equatable {
     }
 }
 
-/// The status line's words for a remote dial that failed and for a goodbye (§7.8).
-enum RemoteCopy {
-    static func dialFailure(_ failure: RemoteDialPolicy.Failure, mac: String, candidate: RemoteDialPolicy.Candidate?,
-                            vpnName: String?, device: String) -> String {
-        let at = candidate?.display ?? "its address"
-        switch failure {
-        case .wrongMac:
-            return "This isn’t the \(mac) this \(device) paired with. If Sill was set up again on it, forget it here and pair again."
-        case .revoked:
-            return "\(mac) no longer accepts this \(device). Pair it again from Sill’s Settings on the Mac."
-        case .remoteOff:
-            return "\(mac) turned off Remote Access."
-        case .busy:
-            return "\(mac) is already serving 8 devices."
-        case .refused:
-            return "\(mac) answered, but Sill isn’t accepting remote connections there. Check that Sill is open and Remote Access is on. If you changed its port, connect at home once."
-        case .vpnOff:
-            let name = candidate.flatMap { vpnLabel($0) }
-            return name.map { "\($0) looks off on this \(device). Turn it on, then tap \(mac)." }
-                ?? "Your VPN looks off on this \(device). Turn it on, then tap \(mac)."
-        case .nameNotFound:
-            let host = candidate?.host ?? "its name"
-            return RemoteDialPolicy.isTailscaleName(host) ? "This \(device) can’t look up \(host). Is Tailscale on?"
-                                                        : "This \(device) can’t look up \(host)."
-        case .localNetwork:
-            return "To reach \(at), allow Local Network for Sill in Settings."
-        case .notSill:
-            return "Something answered at \(at), but it isn’t Sill. Your home’s internet address may have changed."
-        case .noAnswer:
-            if let c = candidate, c.kind == MacAddress.internet, !c.isName {
-                return "\(mac) didn’t answer at \(at). If your home’s internet address changed, connect at home once to update it, or add an address name on the Mac."
-            }
-            return vpnName.map { "\(mac) didn’t answer. It may be asleep, or \($0) may be off on the Mac." } ?? "\(mac) didn’t answer. It may be asleep."
-        }
-    }
-
-    /// A VPN address's service name when it carries one ("Tailscale", "Home WireGuard").
-    static func vpnLabel(_ c: RemoteDialPolicy.Candidate) -> String? {
-        guard c.kind == MacAddress.vpn || RemoteDialPolicy.isVPNAddress(c.host) else { return nil }
-        if !c.via.isEmpty, !c.via.hasPrefix("VPN ("), !["Router", "Address name", "IPv6", "This Mac"].contains(c.via) { return c.via }
-        return RemoteDialPolicy.isVPNAddress(c.host) ? "Tailscale" : nil
-    }
-}
-
 extension StreamClient {
     /// "iPhone" or "iPad", for copy about this device.
     static var deviceWord: String { UIDevice.current.userInterfaceIdiom == .phone ? "iPhone" : "iPad" }
@@ -412,10 +368,13 @@ extension StreamClient {
         }
         hostName = name
         status = why == .automatic ? "Reconnecting to \(name) remotely…" : "Connecting to \(name) remotely…"
-        let candidates = RemoteDialPolicy.order(mac.allAddresses, remotePort: mac.remotePort, lastWorked: mac.lastWorked,
+        // The Mac's own list and the typed addresses first, then the VPN addresses an earlier list of
+        // its had (its VPN was off while this device connected at home: SavedMac.rememberedAddresses).
+        let candidates = RemoteDialPolicy.order(mac.allAddresses, remembered: SavedMacs.remembered(mac, now: Date().timeIntervalSince1970),
+                                                remotePort: mac.remotePort, lastWorked: mac.lastWorked,
                                                 localIPv4: Self.localIPv4Networks())
         #if DEBUG
-        print("remote: dialing \(name) (\(macID)) \(why): \(candidates.map(\.key))")
+        print("remote: dialing \(name) (\(macID)) \(why): \(candidates.map { $0.remembered ? "\($0.key) (remembered)" : $0.key })")
         #endif
         // A Mac set up again (a new key) that this device paired again: at an address that names
         // one machine, its newer record's key may answer for this one, and a handshake completed
@@ -516,7 +475,7 @@ extension StreamClient {
         afterPairingWatch?.cancel()
         afterPairingWatch = nil
         // The automatic reconnect's remote dial goes on with the last session's tour decision.
-        startTourSession(reconnected: s.why == .automatic)
+        sessionConnected(reconnected: s.why == .automatic)
         reconnect = nil
         cancelHomeAsk(idleStatus: false)      // as at home (markConnected): no ask is left for the connect screen
         connected = true
@@ -542,13 +501,13 @@ extension StreamClient {
     /// again (2, 4, 8, then every 10 s) unless the Mac answered for good; anything else says why.
     func remoteDialFailed(macID: String, why: DialReason, failure: RemoteDialPolicy.Failure, candidate: RemoteDialPolicy.Candidate?) {
         let name = displayName(macID)
-        #if DEBUG
-        print("remote: dial of \(name) failed: \(failure)\(candidate.map { " (\($0.key))" } ?? "")")
-        #endif
-        let vpn = savedMac(macID)?.allAddresses.compactMap { a -> String? in
-            RemoteCopy.vpnLabel(RemoteDialPolicy.Candidate(host: a.host, port: a.port ?? 7455, kind: a.kind, via: a.via))
-        }.first
+        // Every address the dial had, the remembered ones too: a VPN off on the Mac while this device
+        // connected at home is still named ("…or Tailscale may be off on the Mac").
+        let vpn = savedMac(macID).flatMap { RemoteCopy.vpnName($0.allAddresses + SavedMacs.remembered($0, now: Date().timeIntervalSince1970)) }
         let words = RemoteCopy.dialFailure(failure, mac: name, candidate: candidate, vpnName: vpn, device: Self.deviceWord)
+        #if DEBUG
+        print("remote: dial of \(name) failed: \(failure)\(candidate.map { " (\($0.key)\($0.remembered ? ", remembered" : ""))" } ?? ""): “\(words)”")
+        #endif
         switch why {
         case .automatic:
             guard var r = reconnect, r.macID == macID else { return }
@@ -637,6 +596,32 @@ extension StreamClient {
             scheduleReconnectRetry()
             reconnectIfListed()
         }
+    }
+
+    /// Picture in Picture ended with Sill in the background (PictureInPicturePolicy.endsSession, #379): the
+    /// session ends now, its connection closed from this side, so the Mac stops capturing for this device at
+    /// once and reads nothing as a slow link. The connect screen says what a loss says, and the automatic
+    /// reconnect is held until Sill is back (`reconnectAtReturn`), then starts as for a loss seen then: as
+    /// after a stay in the background that iOS suspended, whose loss is only seen on the return. Started now,
+    /// a remote dial could connect in the background (its dials do not wait for the foreground, as a row's
+    /// do), and its 120 s could run out while the device is locked. From StreamClient's
+    /// `endSessionIfAway`. Main thread.
+    func endSessionInBackground() {
+        guard connected, let c = connection else { return }
+        let s = session
+        let saved = s?.macID.flatMap { savedMac($0) }
+        let name = saved.map { displayName($0.macID) } ?? hostName
+        let outcome = GoodbyePolicy.outcome(nil, mac: name, device: Self.deviceWord, saved: saved != nil)
+        #if DEBUG
+        print("pip: Picture in Picture ended with Sill in the background: the session ends; its reconnect waits for Sill's return")
+        #endif
+        connection = nil        // its close, which its state handler reports, is a stale callback from here
+        c.cancel()
+        cancelRemoteDial()
+        tearDown(status: outcome.text)
+        reconnect = nil
+        reconnectAtReturn = lostReconnect(session: s, saved: saved, name: name, remoteAllowed: outcome.remoteAllowed)
+        updateDiscovery()
     }
 
     /// A session ended by a notice (GoodbyePolicy): the Mac's words as the status line, spoken like
@@ -880,10 +865,19 @@ extension StreamClient {
             homeInfo.remote(info.issuedAt)
             if first { moveHomeIfListed() }
         }
-        var mac = SavedMacs.refreshed(savedMacs[i], info: info, fingerprint: fingerprint, allowLoopback: Self.keepsLoopback) ?? savedMacs[i]
+        // A list that lacks a VPN address the last one had keeps it remembered (SavedMacs.remembering).
+        var mac = SavedMacs.refreshed(savedMacs[i], info: info, fingerprint: fingerprint, allowLoopback: Self.keepsLoopback,
+                                      now: Date().timeIntervalSince1970) ?? savedMacs[i]
         // The Bonjour name of a network or Direct connection to it: how a host without the tag is
         // still recognised.
         if case .service(let name, _, _, _)? = endpoint { mac.bonjourName = name }
+        #if DEBUG
+        if mac.rememberedAddresses != savedMacs[i].rememberedAddresses {
+            let now = Date().timeIntervalSince1970
+            let kept = (mac.rememberedAddresses ?? []).map { "\($0.address.host) (\($0.address.via), last listed \(Int(now - $0.listedAt)) s ago)" }
+            print("remote: \(displayName(mac.macID)) lists \(mac.addresses.map(\.host)); VPN addresses remembered: \(kept.isEmpty ? "none" : kept.joined(separator: ", "))")
+        }
+        #endif
         if mac != savedMacs[i] {
             savedMacs[i] = mac
             persistSavedMacs()
@@ -921,6 +915,9 @@ extension StreamClient {
     /// A sill://pair link from outside the app: shown for confirmation, never acted on by itself (a
     /// poster or a message could otherwise add a look-alike "Mac" that collects keystrokes).
     func handleOpenURL(_ url: URL) {
+        // A file another app opened in Sill (its share sheet's Sill, Open In): to the Mac, once the person
+        // says so (StreamClient+Files).
+        if url.isFileURL { fileShared(url); return }
         guard url.scheme?.lowercased() == "sill" else { return }
         switch PairLink.parse(url.absoluteString) {
         case .success(let link):
@@ -1182,7 +1179,8 @@ extension StreamClient {
         if overlay, let s = session, !s.route.isRemote, let v = macInfoVerified, v.fingerprint == w.fingerprint, v.info.macID == macID {
             sameMac = true
             mac.bonjourName = s.bonjourName
-            mac = SavedMacs.refreshed(mac, info: v.info, fingerprint: v.fingerprint, allowLoopback: Self.keepsLoopback) ?? mac
+            mac = SavedMacs.refreshed(mac, info: v.info, fingerprint: v.fingerprint, allowLoopback: Self.keepsLoopback,
+                                      now: Date().timeIntervalSince1970) ?? mac
             session?.macID = macID
         }
         savedMacs = SavedMacs.adding(mac, to: savedMacs)

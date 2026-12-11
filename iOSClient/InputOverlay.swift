@@ -4,6 +4,21 @@ import UIKit.UIGestureRecognizerSubclass
 import GameController
 import StreamProtocol
 
+/// What the stream's surfaces need of the client for an Apple Pencil (`StreamClient.penLink`).
+struct PenLink {
+    /// Whether a stroke that begins now goes to the Mac as a pen's (kind 45): the switch, and the Mac.
+    var asPen: () -> Bool = { false }
+    /// One Pencil message (`StreamClient.sendPen`).
+    var send: (PenInput) -> Void = { _ in }
+    /// The tip landed (`true`) or lifted, at a touch's time.
+    var touching: (Bool, TimeInterval) -> Void = { _, _ in }
+    /// Whether a finger stroke that began at this time says nothing: a palm resting while the Pencil
+    /// draws (PenStrokes.Palm), while Ignore Fingers While Drawing is on.
+    var fingersSilent: (TimeInterval) -> Bool = { _ in false }
+    /// This device's Pencil switches, read as a stroke or a hover begins (PencilSettings).
+    var settings: () -> PencilSettings = { PencilSettings() }
+}
+
 /// The touch layer over the streamed video. Direct-touch model: where you touch is where the Mac's
 /// pointer goes, and the Apple Pencil is the mouse. Everything leaves here as an `InputEvent` whose
 /// position is a fraction of the *video frame*, not of this view — the video is drawn aspect-fit by
@@ -35,9 +50,12 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     /// The assistant item's groups, put back when the person's own keyboard holds it.
     private var assistantGroups: (leading: [UIBarButtonItemGroup], trailing: [UIBarButtonItemGroup])?
 
-    /// Modifiers the portrait key row is holding down for the next keystroke. Empty in landscape
-    /// unless the user latched one before rotating.
+    /// Modifiers the portrait key row is holding down for the next keystroke, while a key row is on
+    /// screen to show them: empty on the device's side, in full screen and under the laptop pose's
+    /// Keyboard toggle, whatever the row latched or locked before (ModifierLock.carried, #268).
     var latchedModifiers: KeyModifiers = []
+    /// The part of `latchedModifiers` a use leaves latched: locked on the key row (ModifierLock).
+    var lockedModifiers: KeyModifiers = []
     /// Fires once a latch has been spent, so the key row can un-highlight itself.
     var onModifiersConsumed: (() -> Void)?
 
@@ -82,6 +100,11 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     /// True between the `.scrollGesture(.began)` this view sent and its `.ended`, so an end is
     /// never sent for a pan that could not begin (no video yet).
     private var scrollGestureOpen = false
+    /// The scroll in progress has had a change since it began. A finger's pan that UIKit lets begin only as the
+    /// finger lifts (full screen's swipe in held it while it judged a touch at the left edge with the controls
+    /// hidden, and the lift said it was not one: EdgeRecognizers.releasedAtLift) begins and ends with no change
+    /// between, and its end then sends the travel first, so none is lost. Every other pan is as before.
+    private var scrollChanged = false
     /// -1 while Reverse Scrolling turns the scroll in progress around (a finger's drag; a connected
     /// trackpad's or wheel's never), else 1 (`ScrollDirection`): read as each scroll begins, so its
     /// deltas and the coast after its lift keep the direction it began with.
@@ -95,6 +118,10 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     /// `keyRepeat`): a hardware keyboard's characters go to it as keys only then (KeyTyping), as a Mac that
     /// repeats none would type each once. Asked as each key goes down.
     var macRepeatsKeys: () -> Bool = { false }
+    /// Whether the session's Mac has the ISO keyboards' two extra keys (ISOKeys.macHasThem, its window list's
+    /// `keyRepeat` 2 or more): ⌥ with one of them goes to it as a key only then, and to a Mac before them
+    /// through iPadOS's text system (ForwardedKeys.isoTyped). Asked as each key goes down.
+    var macHasISOKeys: () -> Bool = { false }
     /// A three- or four-finger gesture this view decided, for the Mac (`StreamClient.sendGesture`,
     /// which checks this device's switch and the Mac's `gestures`, and shows the Desktop first while
     /// a window streams). True when it went.
@@ -103,16 +130,36 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     /// of the stroke reaches the Mac but its gesture (`strokes.silent`, each finger handler's first
     /// line).
     private let strokes = StrokeObserver()
+    /// The Pencil as a pen (docs/pencil-pressure-plan.md §5.2): the client's side of it, and this
+    /// view's stroke and hover (PenStrokes), which say what goes to the Mac as kind 45.
+    var pen = PenLink()
+    private var penStrokes = PenStrokes()
+    /// Smooth Pencil Lines' filter for the stroke under way (PenSmoothing), nil while it is off or between
+    /// strokes.
+    private var penSmoothing: PenSmoothing?
+    /// A finger stroke that says nothing because the Pencil's tip is, or just was, on the glass: a
+    /// resting palm must not click, right-click, scroll or make a gesture (each finger handler).
+    private var palm: Bool { pen.fingersSilent(strokes.strokeBeganAt) }
     /// The finger pan, for where a scroll that a stroke's silence closes ends.
     private weak var scrollPan: UIPanGestureRecognizer?
-    /// Whether this session's Mac takes a pinch (`WindowList.magnify`): without it no pinch is
-    /// recognized and the two fingers scroll as before.
-    var magnifyAvailable: () -> Bool = { false }
-    private weak var pinch: UIPinchGestureRecognizer?
-    /// True between the `.magnify(.began)` this view sent and its `.ended`.
-    private var magnifyOpen = false
-    /// The pinch's scale when the last event was sent, so each event carries only its own change.
-    private var lastPinchScale: CGFloat = 1
+    /// Whether this session's Mac takes a two-finger pinch and turn (`StreamClient.hostPinch`, the window
+    /// list's `pinch`): Pinch's Zoom on ‹Mac› sends them only to a Mac that does (PinchRouting); on any other
+    /// the picture zooms as before. Asked as each stroke begins and as a trackpad's pinch begins.
+    var macTakesPinch: () -> Bool = { false }
+    /// A trackpad connected to an iPad pinching and turning over the picture (iPadOS's transform events, at its
+    /// pointer): the Mac's pinch and turn under Zoom on ‹Mac› (`handlePointerPinch`, `handlePointerRotation`).
+    /// They take no touch at all (`gestureRecognizer(_:shouldReceive:)`), so a click of that trackpad and the
+    /// Apple Pencil are never held back or cancelled by them. Fingers have no recognizer of their own for a
+    /// pinch: the stroke rule decides them (StreamZoom.Stroke, `zoomTouch`).
+    private weak var pointerPinch: UIPinchGestureRecognizer?
+    private weak var pointerRotation: UIRotationGestureRecognizer?
+    /// The Mac's pinch and turn this view has open, and where (a frame fraction): from a stroke of fingers
+    /// (`stroke`, at the place the stroke rule gives) or a connected trackpad (`pointer`, where its pointer was
+    /// as it began). Each gesture's began went out, its ended not yet.
+    private var macPinch = MacPinchSent()
+    /// The trackpad's pinch scale and turn at the last event sent, so each event carries only its own change.
+    private var pointerPinchLast: CGFloat = 1
+    private var pointerRotationLast: CGFloat = 0
     /// The iPad's trackpad (two fingers) or a Magic Mouse, and a mouse's wheel: scroll events over the
     /// picture, which carry no touch (`handleTrackpadScroll`, `handleWheel`).
     private weak var trackpadScroll: UIPanGestureRecognizer?
@@ -135,6 +182,9 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     /// The finger pan opened the Mac's scroll (its stroke was the Mac's when it began): its steps and its
     /// end go out. A pan whose stroke the picture took sends nothing at all.
     private var fingerScroll = false
+    /// A finger held on the picture: with Hold, Then Drag on (the default), a right click at its lift or a
+    /// left drag once it moves; off, a right click at once (TouchHold).
+    private var hold = TouchHold()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -162,7 +212,7 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
         // keeps the button down while the finger moves (select text, drag a window or a file), and lets
         // go when the finger lifts. The right button is a tap with two fingers.
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress))
-        longPress.minimumPressDuration = 0.45
+        longPress.minimumPressDuration = TouchHold.press
         longPress.allowedTouchTypes = directOnly
         addGestureRecognizer(longPress)
 
@@ -201,26 +251,37 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
             if mask == .continuous { trackpadScroll = scroll } else { wheelScroll = scroll }
         }
 
-        // Two fingers pinching: the Mac's magnify gesture (zoom in Maps, Preview, Safari, Photos). It
-        // recognizes beside the finger pan, as on a Mac's trackpad, and goes on beside it
-        // (zoom while moving).
-        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch))
-        // Fingers on the glass, and the iPad's trackpad: its pinch arrives as a pinch gesture with no
-        // touches (or indirect-pointer ones), which this recognizer takes. Two touches are needed to
-        // pinch, so the Pencil and a mouse's click never begin it.
-        pinch.allowedTouchTypes = [UITouch.TouchType.direct, .indirectPointer, .indirect, .pencil].map { NSNumber(value: $0.rawValue) }
-        pinch.delegate = self
-        addGestureRecognizer(pinch)
-        self.pinch = pinch
+        // A trackpad connected to an iPad pinching or turning over the picture: the Mac's own pinch and turn,
+        // at the pointer, under Pinch's Zoom on ‹Mac› (PinchRouting; Rotate on ‹Mac› for the turn), and nothing
+        // otherwise, as before. iPadOS hands them over as transform events, which only a recognizer allowing
+        // `.indirectPointer` gets; neither takes a touch (`gestureRecognizer(_:shouldReceive:)`), nor would
+        // cancel or delay one it saw, so a click of that trackpad stays the pointer's (`touchesBegan`) and the
+        // Pencil's touches reach this view whole, as "every finger recognizer is direct-touch only" keeps them.
+        let pointerPinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePointerPinch))
+        let pointerRotation = UIRotationGestureRecognizer(target: self, action: #selector(handlePointerRotation))
+        for recognizer in [pointerPinch, pointerRotation] as [UIGestureRecognizer] {
+            recognizer.allowedTouchTypes = pointerOnly
+            recognizer.cancelsTouchesInView = false
+            recognizer.delaysTouchesBegan = false
+            recognizer.delaysTouchesEnded = false
+            recognizer.delegate = self
+            addGestureRecognizer(recognizer)
+        }
+        self.pointerPinch = pointerPinch
+        self.pointerRotation = pointerRotation
 
         // Three fingers or more: a gesture for the Mac, never a click, a right click or a scroll
         // (StrokeObserver, TrackpadGestures). It only watches: it takes no touch from the
         // recognizers above and delays none. Two fingers that pinch, and any two on a zoomed picture,
         // are the picture's (StreamZoom.Stroke, from the same touches): no recognizer of their own, so
-        // nothing of theirs can begin, end or scroll the Mac behind the rule's back.
+        // nothing of theirs can begin, end or scroll the Mac behind the rule's back. Under Pinch's Zoom on
+        // ‹Mac› the same rule makes them the Mac's own pinch, and its turn with Rotate on ‹Mac› (`zoomTouch`).
         scrollPan = pan
         strokes.onSilenced = { [weak self] in self?.strokeSilenced() }
-        strokes.onGesture = { [weak self] gesture, fingers in _ = self?.sendGesture(gesture, fingers) }
+        strokes.onGesture = { [weak self] gesture, fingers in
+            guard let self, !self.palm else { return }
+            _ = self.sendGesture(gesture, fingers)
+        }
         strokes.onTouch = { [weak self] touch in self?.zoomTouch(touch) }
         addGestureRecognizer(strokes)
 
@@ -254,8 +315,12 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
 
     // MARK: - Coordinates
 
-    /// Where the layer actually draws the video inside this view.
-    private var videoRect: CGRect { HEVCDisplayView.videoRect(in: bounds, videoSize: videoSize) }
+    /// Where the layer actually draws the video inside this view (PictureFit: one for one where the picture is this
+    /// pane's own pixels less a hairline, as the stream view's frame is then).
+    private var videoRect: CGRect { HEVCDisplayView.videoRect(in: bounds, videoSize: videoSize, screenScale: screenScale) }
+
+    /// This view's screen's pixels a point.
+    private var screenScale: CGFloat? { window?.screen.scale ?? traitCollection.displayScale }
 
     /// A point in this view as a fraction of the video frame. Points in the letterbox are clamped to
     /// the video's edge when `clamped` (moves and drags should keep working past the edge) and
@@ -287,7 +352,7 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     /// Single tap: put the pointer there first, then click. The move matters — the Mac's cursor is
     /// wherever the last event left it, and hover state (menus, tooltips) follows it.
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
-        guard !strokes.silent else { return }
+        guard !strokes.silent, !palm else { return }
         tap(at: gesture.location(in: self))
     }
 
@@ -303,48 +368,6 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
         sendPointer(.leftUp, at: point, clamped: false)
     }
 
-    /// Touch and hold: the left button goes down where the finger is and stays down while it moves, then
-    /// comes up where it lifts, so the Mac sees a held button and a drag. UIKit's long press keeps
-    /// reporting the finger once it has begun, and fails the finger pan, so a hold never also scrolls.
-    /// What is composed goes, and what was typed is forgotten, only past the letterbox's guard, as for a tap.
-    @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
-        let point = gesture.location(in: self)
-        switch gesture.state {
-        case .began:
-            guard !strokes.silent else { return }
-            setOwnPointer(nil, .none)
-            guard sendPointer(.move, at: point, clamped: false) != nil else { return }
-            forgetTyped()
-            sendPointer(.leftDown, at: point, clamped: false)
-            holdOpen = true
-            holdLast = point
-        case .changed:
-            guard holdOpen else { return }
-            holdLast = point
-            sendPointer(.move, at: point, clamped: true)
-        case .ended:
-            closeHold(at: point)
-        case .cancelled, .failed:
-            closeHold(at: holdLast ?? point)
-        default:
-            break
-        }
-    }
-
-    /// True between the `.leftDown` a touch and hold sent and its `.leftUp`.
-    private var holdOpen = false
-    private var holdLast: CGPoint?
-
-    /// Lets go of the button a hold has down, where the finger last was; nothing if none is down. Also for
-    /// everything that ends a hold without the finger lifting: three fingers landing (a Mac gesture),
-    /// the view leaving the screen, a system cancel.
-    private func closeHold(at point: CGPoint) {
-        guard holdOpen else { return }
-        holdOpen = false
-        holdLast = nil
-        sendPointer(.leftUp, at: point, clamped: true)
-    }
-
     /// A tap with two fingers: the right button, where they are (their midpoint), as a trackpad's.
     @objc private func handleTwoFingerTap(_ gesture: UITapGestureRecognizer) {
         guard !strokes.silent, gesture.state == .ended else { return }
@@ -354,6 +377,40 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
         forgetTyped()
         sendPointer(.rightDown, at: point, clamped: false)
         sendPointer(.rightUp, at: point, clamped: false)
+    }
+
+    /// Long press: the right button, since there is no second finger to spare for it. With this device's
+    /// Hold, Then Drag on (the default since Noah's 2026-11-20; TouchHold, read as each hold begins), at the
+    /// lift if it lifts where it was pressed, and moved on, a drag with the left button instead; off, at
+    /// once, as before #178. The pointer goes there as the hold begins; what is composed goes, and what was
+    /// typed is forgotten, only past the letterbox's guard, as for a tap.
+    @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+        let point = gesture.location(in: self)
+        switch gesture.state {
+        case .began:
+            guard !strokes.silent, !palm else { return }     // a palm's hold says nothing; one begun ends as it began
+            setOwnPointer(nil, .none)
+            guard sendPointer(.move, at: point, clamped: false) != nil else { return }
+            forgetTyped()
+            sendHeld(hold.began(at: point, drags: StreamClient.holdThenDragOn))
+        case .changed: sendHeld(hold.moved(to: point))
+        case .ended: sendHeld(hold.ended(at: point))
+        case .cancelled, .failed: sendHeld(hold.cancelled())
+        default: break
+        }
+    }
+
+    private func sendHeld(_ held: [TouchHold.Send]) {
+        for s in held {
+            switch s {
+            case .leftDown(let p): sendPointer(.leftDown, at: p, clamped: true)
+            case .move(let p): sendPointer(.move, at: p, clamped: true)
+            case .leftUp(let p): sendPointer(.leftUp, at: p, clamped: true)
+            case .rightClick(let p):
+                sendPointer(.rightDown, at: p, clamped: false)
+                sendPointer(.rightUp, at: p, clamped: false)
+            }
+        }
     }
 
     /// Finger pan: scrolling, not dragging, shaped like a Mac trackpad gesture so the Mac
@@ -367,59 +424,62 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     /// to its end, even after one of them lifts.
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
         guard !strokes.silent else { return }
+        // The Pencil landed during this scroll, or the scroll is a palm's: it ends here, with no
+        // coast, as a stroke that goes silent ends one.
+        if palm { strokeSilenced(); return }
         if gesture.state == .began {
             zoomStroke.panBegan()
+            sendMacSteps()
             fingerScroll = zoomStroke.scrollsMac
-            // Immersive's top edge (docs/immersive-plan.md): a drag that began within 20 pt of the
-            // screen's top and goes mostly down reveals the bar, and none of it scrolls the Mac.
-            edgeSwipeTaken = edgeSwipe(gesture)
-        }
-        if edgeSwipeTaken {
-            if gesture.state == .ended || gesture.state == .cancelled || gesture.state == .failed {
-                edgeSwipeTaken = false
-                fingerScroll = false
+        } else if gesture.state == .ended, !fingerScroll, !scrollGestureOpen, EdgeRecognizers.releasedAtLift(in: window) {
+            // UIKit let the pan go only at the lift (full screen's swipe in held it there,
+            // EdgeRecognizers.releasedAtLift) and ended it without a begin: it begins here, so its end carries the
+            // travel (`scrollChanged`).
+            zoomStroke.panBegan()
+            sendMacSteps()
+            fingerScroll = zoomStroke.scrollsMac
+            if fingerScroll {
+                scroll(.began, at: gesture.location(in: self), translation: .zero, velocity: .zero, from: .finger)
+                carryHeldTravel(gesture)
             }
-            return
         }
         guard fingerScroll else { return }
         if gesture.state == .ended || gesture.state == .cancelled { fingerScroll = false }
         scroll(gesture, .finger)
+        if gesture.state == .began { carryHeldTravel(gesture) }
     }
 
-    /// The finger pan in progress revealed Immersive's bar (`edgeSwipe`): the rest of it is not a scroll.
-    private var edgeSwipeTaken = false
-    /// Where the finger pan's first finger landed, in the window's space.
-    private var panLanding: CGPoint?
-
-    /// Whether the pan beginning now is Immersive's edge swipe, and if so, the bar revealed: only while
-    /// Immersive applies (`keyboardProxy.immersiveActive`), judged in the window's space, which is the
-    /// screen's while Immersive applies (it applies only when Sill fills the screen).
-    private func edgeSwipe(_ gesture: UIPanGestureRecognizer) -> Bool {
-        // From where the finger landed (`panLanding`) to where the pan begins: UIKit begins it only
-        // after the finger has moved, and with a translation of zero.
-        guard let proxy = keyboardProxy, proxy.immersiveActive, let window, let start = panLanding else { return false }
-        let now = gesture.location(in: window)
-        guard ImmersivePolicy.revealsFromEdge(startY: Double(start.y), dx: Double(now.x - start.x), dy: Double(now.y - start.y))
-        else { return false }
-        #if DEBUG
-        print("immersive: the top edge's swipe (from \(Int(start.y.rounded())) pt), not a scroll")
-        #endif
-        proxy.immersiveEdge?()
-        return true
+    /// A finger's pan full screen's swipe in held while it judged a stroke at the left edge, the controls hidden
+    /// (EdgeRecognizers.heldLanding): UIKit begins it only as the swipe in lets the stroke go and counts its
+    /// translation from there, where on its own it counts from 10 pt past the landing
+    /// (EdgeRecognizers.panHysteresis). The next delta carries the difference, so the Mac scrolls what the same
+    /// stroke scrolls anywhere else. A pan that began on its own, as the swipe in let go, needs nothing: its
+    /// translation's origin is already there.
+    private func carryHeldTravel(_ gesture: UIPanGestureRecognizer) {
+        guard gesture.numberOfTouches <= 1, let window, let held = EdgeRecognizers.heldLanding(in: window) else { return }
+        let landing = convert(held, from: window)
+        let location = gesture.location(in: self)
+        let t = gesture.translation(in: self)
+        let d = CGPoint(x: location.x - landing.x, y: location.y - landing.y)
+        let length = hypot(d.x, d.y)
+        let h = EdgeRecognizers.panHysteresis
+        guard length > h else { return }
+        let own = CGPoint(x: landing.x + d.x / length * h, y: landing.y + d.y / length * h)
+        let now = CGPoint(x: location.x - t.x, y: location.y - t.y)
+        lastPanTranslation = CGPoint(x: own.x - now.x, y: own.y - now.y)
     }
 
     /// Every direct touch on the picture, from the stroke observer: who the stroke belongs to, and while
     /// it is the picture's, its pinch, in this view's points (StreamZoom.Stroke). Before there is a
-    /// picture the stroke is judged as ever but nothing zooms.
+    /// picture the stroke is judged as ever but nothing zooms. Under Pinch's Zoom on ‹Mac›, for a Mac that
+    /// takes it (PinchRouting, read as the stroke's first finger lands), a pinch is the Mac's instead, by
+    /// the same rule: its steps go out as the Mac's pinch and turn (`sendMacSteps`), and nothing zooms.
     private func zoomTouch(_ touch: StrokeObserver.Touch) {
-        // With Pinch Zooms the Mac's App on, two fingers are the Mac's pinch (`handlePinch`), never the
-        // picture's: the stroke is not judged and the picture stays as it is.
-        guard !Self.pinchZoomsMac else { return }
         var z = zoom
         var changed = false
         switch touch {
         case .down(let id, let point):
-            zoomStroke.down(id, at: point, zoom: z)
+            zoomStroke.down(id, at: point, zoom: z, target: fingerTarget())
         case .moved(let moves):
             if videoRect.isEmpty {
                 var scratch = z
@@ -431,6 +491,44 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
             changed = zoomStroke.up(id, zoom: &z)
         }
         if changed { zoom = z }
+        sendMacSteps()
+    }
+
+    /// What a stroke's pinch is for, as its first finger lands: the picture's zoom, or under Zoom on ‹Mac› for a
+    /// Mac that takes it, the Mac's own pinch, and its turn with Rotate on ‹Mac› (PinchRouting).
+    private func fingerTarget() -> StreamZoom.Stroke.Target {
+        let zoomOnMac = PinchRouting.zoomOnMacStored, takes = macTakesPinch()
+        guard PinchRouting.owner(.fingers, zoomOnMac: zoomOnMac, macTakesPinch: takes) == .mac else { return .picture }
+        return .mac(turns: PinchRouting.turns(.fingers, zoomOnMac: zoomOnMac, rotate: PinchRouting.rotateStored, macTakesPinch: takes))
+    }
+
+    /// The Mac's pinch and turn from the stroke's last step (StreamZoom.Stroke.macSteps), at the stroke's place:
+    /// the point where the fingers landed, as a frame fraction fixed as the first gesture opens. Before there is
+    /// a picture nothing goes, and an end goes only for a gesture whose began did.
+    private func sendMacSteps() {
+        for step in zoomStroke.macSteps {
+            switch step {
+            case .magnify(let phase, let amount): sendMac(.magnify, phase, amount, from: .stroke)
+            case .rotate(let phase, let degrees): sendMac(.rotate, phase, degrees, from: .stroke)
+            }
+        }
+    }
+
+    /// One event of the Mac's pinch or turn, from a stroke of fingers or a connected trackpad, through
+    /// `macPinch` (MacPinchSent.event): a began only with a place on the picture (the stroke's, or the pointer's
+    /// `point`), a change or an end only while its began is out, every event of one gesture at its began's place.
+    /// The first to begin stops a coasting flick and hands this device the pointer, as a scroll does.
+    private func sendMac(_ kind: MacPinchSent.Kind, _ phase: StreamZoom.Stroke.MacStep.Phase, _ value: Double,
+                         from source: MacPinchSent.Source, at point: CGPoint? = nil) {
+        // Only to a Mac that takes the pinch (the window list's `pinch`): one that stopped taking it (another
+        // session) is sent nothing more of what was open.
+        guard macTakesPinch() else { macPinch.forget(); return }
+        let wasOpen = macPinch.isOpen
+        guard let event = macPinch.event(kind, phase, value, from: source, at: { [self] in
+            (point ?? zoomStroke.macAt).flatMap { normalized($0, clamped: true) }
+        }) else { return }
+        if phase == .began, !wasOpen { momentum.stop(); setOwnPointer(nil, .none) }
+        send(event)
     }
 
     /// The iPad's trackpad (two fingers) or a Magic Mouse over the picture: the finger pan's path, at
@@ -533,6 +631,7 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
         case .began:
             setOwnPointer(nil, .none)
             lastPanTranslation = .zero
+            scrollChanged = false
             // A new pan while the last flick is still coasting ends the coast first, so the Mac
             // sees momentumEnded before this gesture's began. (touchesBegan has usually done it.)
             momentum.stop()
@@ -548,10 +647,15 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
             // once it has moved, and its first change carries that, as always.
             if source != .finger { scrolled(to: translation, at: location) }
         case .changed:
+            scrollChanged = true
             scrolled(to: translation, at: location)
         case .ended, .cancelled:
-            // What a trackpad's or a wheel's last event moved, if its change never came.
+            // What a trackpad's or a wheel's last event moved, if its change never came; and a finger's whole
+            // travel when its pan began only at the lift (`scrollChanged`).
             if source != .finger, state == .ended { scrolled(to: translation, at: location) }
+            if source == .finger, state == .ended, !scrollChanged, scrollGestureOpen, EdgeRecognizers.releasedAtLift(in: window) {
+                scrolled(to: translation, at: location)
+            }
             lastPanTranslation = .zero
             // A wheel never opened a gesture: nothing to close, and no coast.
             guard scrollGestureOpen else { return }
@@ -580,61 +684,45 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
         send(.scroll(x: p.x, y: p.y, dx: Double(dx) * scrollFactor, dy: Double(dy) * scrollFactor))
     }
 
-    // MARK: Pinch
+    // MARK: A connected trackpad's pinch and turn
 
-    @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
-        let finished = gesture.state == .ended || gesture.state == .cancelled || gesture.state == .failed
-        guard !strokes.silent else {
-            if finished { closePinch(at: gesture.location(in: self)) }
-            return
-        }
-        // A trackpad's pinch has no touches and is at the pointer; a finger left of a touch pinch keeps
-        // the place the pair was at.
-        let location = gesture.numberOfTouches == 1 ? (lastPinchLocation ?? gesture.location(in: self)) : gesture.location(in: self)
-        lastPinchLocation = location
+    /// A trackpad connected to an iPad pinching over the picture: under Zoom on ‹Mac›, for a Mac that takes it
+    /// (`gestureRecognizerShouldBegin`), the Mac's own pinch where iPadOS's pointer is as it begins, each event
+    /// the scale's change since the last. Its end, or a cancel, ends it.
+    @objc private func handlePointerPinch(_ gesture: UIPinchGestureRecognizer) {
         switch gesture.state {
         case .began:
-            // Fingers on the glass are the picture's pinch unless the Mac's is chosen (StreamZoom); a
-            // trackpad's pinch has no touches and is always the Mac's.
-            if gesture.numberOfTouches > 0, !Self.pinchZoomsMac { return }
-            guard magnifyAvailable(), let p = normalized(location, clamped: true) else { return }
-            // The scroll the two fingers may be making goes on (`endScrollForPinch`).
-            endScrollForPinch(at: location)
-            setOwnPointer(nil, .none)
-            lastPinchScale = gesture.scale
-            magnifyOpen = true
-            send(.magnify(.began, x: p.x, y: p.y, amount: 0))
+            pointerPinchLast = gesture.scale
+            sendMac(.magnify, .began, 0, from: .pointer, at: gesture.location(in: self))
         case .changed:
-            guard magnifyOpen, let p = normalized(location, clamped: true) else { return }
             let scale = gesture.scale
-            guard scale > 0, lastPinchScale > 0 else { return }
-            let amount = Double(scale / lastPinchScale - 1)
-            lastPinchScale = scale
+            guard scale > 0, pointerPinchLast > 0, scale.isFinite else { return }
+            let amount = Double(scale / pointerPinchLast - 1)
+            pointerPinchLast = scale
             guard amount != 0 else { return }
-            send(.magnify(.changed, x: p.x, y: p.y, amount: amount))
-        case .ended, .cancelled, .failed:
-            closePinch(at: location)
+            sendMac(.magnify, .changed, amount, from: .pointer)
         default:
-            break
+            sendMac(.magnify, .ended, 0, from: .pointer)
         }
     }
 
-    private var lastPinchLocation: CGPoint?
-
-    /// Ends the pinch the Mac has open, wherever the fingers last were; nothing if none is.
-    private func closePinch(at location: CGPoint) {
-        lastPinchLocation = nil
-        guard magnifyOpen else { return }
-        magnifyOpen = false
-        let p = normalized(location, clamped: true) ?? (x: 0.5, y: 0.5)
-        send(.magnify(.ended, x: p.x, y: p.y, amount: 0))
-    }
-
-    /// A new pinch ends the coast of an earlier flick, as a new pan does. The scroll the two fingers are
-    /// making goes on beside the pinch: the pan follows the fingers' midpoint and the pinch their
-    /// spread, so a gesture can zoom while it moves, as a Mac trackpad's does (Maps, Photos).
-    private func endScrollForPinch(at location: CGPoint) {
-        momentum.stop()
+    /// The same trackpad turning, with Rotate on ‹Mac› as well: the Mac's turn, counterclockwise positive as the
+    /// Mac shows it (UIKit's rotation grows clockwise on screen).
+    @objc private func handlePointerRotation(_ gesture: UIRotationGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            pointerRotationLast = gesture.rotation
+            sendMac(.rotate, .began, 0, from: .pointer, at: gesture.location(in: self))
+        case .changed:
+            let rotation = gesture.rotation
+            guard rotation.isFinite else { return }
+            let turn = rotation - pointerRotationLast
+            pointerRotationLast = rotation
+            guard turn != 0 else { return }
+            sendMac(.rotate, .changed, StreamZoom.Stroke.macDegrees(turn), from: .pointer)
+        default:
+            sendMac(.rotate, .ended, 0, from: .pointer)
+        }
     }
 
     // MARK: Which recognizer may scroll
@@ -646,19 +734,24 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
         if gestureRecognizer === scrollPan || gestureRecognizer === trackpadScroll || gestureRecognizer === wheelScroll {
             return !scrollGestureOpen
         }
-        if gestureRecognizer === pinch { return magnifyAvailable() && !strokes.silent }
+        // A connected trackpad's pinch and turn: the Mac's under Zoom on ‹Mac› (Rotate on ‹Mac› for the turn), for a
+        // Mac that takes them, and never while a scroll is open (a trackpad's two fingers scroll or pinch, as on a
+        // Mac). Under Zoom Picture they go nowhere, as before (PinchRouting).
+        if gestureRecognizer === pointerPinch || gestureRecognizer === pointerRotation {
+            let zoomOnMac = PinchRouting.zoomOnMacStored, takes = macTakesPinch()
+            let mine = gestureRecognizer === pointerPinch
+                ? PinchRouting.owner(.pointer, zoomOnMac: zoomOnMac, macTakesPinch: takes) == .mac
+                : PinchRouting.turns(.pointer, zoomOnMac: zoomOnMac, rotate: PinchRouting.rotateStored, macTakesPinch: takes)
+            return mine && !scrollGestureOpen
+        }
         return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
 
-    /// The pointer's scrolls take scroll events only: no touch at all (UIKit asks this for touches, not
-    /// for scroll events).
+    /// The pointer's scrolls take scroll events only, and a connected trackpad's pinch and turn transform events
+    /// only: no touch at all (UIKit asks this for touches, not for those events).
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        // The finger pan's first finger, where it landed: Immersive's edge swipe is judged from there
-        // (`edgeSwipe`), the pan's own `.began` coming only after it has moved.
-        if gestureRecognizer === scrollPan, gestureRecognizer.numberOfTouches == 0 {
-            panLanding = touch.location(in: window)
-        }
-        return !(gestureRecognizer === trackpadScroll || gestureRecognizer === wheelScroll)
+        !(gestureRecognizer === trackpadScroll || gestureRecognizer === wheelScroll
+                 || gestureRecognizer === pointerPinch || gestureRecognizer === pointerRotation)
     }
 
     /// The pointer's scrolls and its hover run together: the pointer rests over the picture while two
@@ -666,11 +759,12 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         let scrolls = [trackpadScroll, wheelScroll].compactMap { $0 }
-        // The pinch and the finger pan recognize together and stay together: two fingers zoom while
-        // they move (the pan follows their midpoint, the pinch their spread).
-        for pan in [scrollPan, trackpadScroll] {
-            if (gestureRecognizer === pinch && other === pan && pan != nil) || (gestureRecognizer === pan && pan != nil && other === pinch) { return true }
+        // A connected trackpad's pinch and turn run together, one hand's gesture, with the pointer's hover too.
+        let transforms = [pointerPinch, pointerRotation].compactMap { $0 } as [UIGestureRecognizer]
+        if transforms.contains(where: { $0 === gestureRecognizer }) {
+            return transforms.contains { $0 === other } || other === hover
         }
+        if transforms.contains(where: { $0 === other }) { return gestureRecognizer === hover }
         return (scrolls.contains { $0 === gestureRecognizer } && other === hover)
             || (scrolls.contains { $0 === other } && gestureRecognizer === hover)
     }
@@ -680,11 +774,12 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     /// than `chordTravel`. Nothing else of the stroke goes out but its gesture, and a picture its first
     /// two fingers had pinched goes back to how the stroke found it (StreamZoom.Stroke).
     private func strokeSilenced() {
-        if let held = holdLast { closeHold(at: held) }
         lastPanTranslation = .zero
         fingerScroll = false
+        sendHeld(hold.cancelled())
         var z = zoom
         if zoomStroke.silenced(zoom: &z) { zoom = z }
+        sendMacSteps()
         guard scrollGestureOpen else { return }
         scrollGestureOpen = false
         let p = scrollPan.flatMap { normalized($0.location(in: self), clamped: true) } ?? (x: 0.5, y: 0.5)
@@ -715,10 +810,8 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window == nil {
-            momentum.stop()
-            releaseForwardedKeys()
-            commitComposition("left its window")
-            if let held = holdLast { closeHold(at: held) }
+            momentum.stop(); releaseForwardedKeys(); commitComposition("left its window")
+            if penStrokes.gone() { pen.send(PenInput(phase: PenInput.leave)) }   // the Mac's pen is no longer here
         }
         // A session's start, a rotation's other layout, a reconnect's new screen: the proxy takes the
         // keyboard for a hardware keyboard (on the next turn, once this view is settled in the window).
@@ -772,6 +865,38 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
         }
         for id in ids { zoomTouch(.up(id)) }
         return zoom
+    }
+
+    /// `pen hover|down|move|up|away X,Y[,P[,ALT,AZ]]`: a Pencil at that fraction of the video frame,
+    /// through the Pencil's own path below the touch callbacks, as a pen's or, when the stroke is the
+    /// mouse's (the switch off, a Mac that takes no pen), as the mouse events those callbacks send.
+    /// Says which.
+    func scriptPen(_ what: String, x: Double, y: Double, pressure: Double?, altitude: Double?, azimuth: Double?) -> String {
+        let now = ProcessInfo.processInfo.systemUptime
+        let reading = PenStrokes.Reading(x: x, y: y, pressure: pressure ?? 0.5, altitude: altitude, azimuth: azimuth, time: now)
+        switch what {
+        case "hover":
+            switch penStrokes.hover(isPencil: true, penMode: pen.asPen()) {
+            case .ignore: return "ignored: the tip is down"
+            case .pen: pencilHover((x, y), altitude: altitude ?? .pi / 2, azimuth: azimuth ?? 0); return "a pen's"
+            case .mouse: send(.pointer(.move, x: x, y: y))
+            }
+        case "down":
+            if pencilDown(reading, at: now) { return "a pen's" }
+            send(.pointer(.move, x: x, y: y)); send(.pointer(.leftDown, x: x, y: y))
+        case "move":
+            if pencilMoved([reading]) { return "a pen's" }
+            send(.pointer(.move, x: x, y: y))
+        case "up":
+            if pencilUp(reading, at: now, as: PenInput.up) { return "a pen's" }
+            send(.pointer(.leftUp, x: x, y: y))
+        case "away":
+            pencilHoverEnded()
+            return "the hover ended"
+        default:
+            return "not a pen step"
+        }
+        return "the mouse's"
     }
 
     /// `key USAGE`: a hardware key, down and up with no modifier, as `pressesBegan` and
@@ -853,11 +978,115 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
         case .began, .changed:
             if gesture.state == .began { hoverIsPencil = false }
             if gesture.zOffset > 0 || gesture.altitudeAngle > 0 { hoverIsPencil = true }
+            switch penStrokes.hover(isPencil: hoverIsPencil, penMode: pen.asPen()) {
+            case .ignore:
+                return   // stale: the Pencil's tip is on the glass (PenStrokes.hover)
+            case .pen:
+                // As a pen (kind 45): the hover with the Pencil's angles, so the Mac's app sees a pen
+                // in range, leaning as it leans.
+                pencilHover(normalized(gesture.location(in: self), clamped: true),
+                            altitude: Double(gesture.altitudeAngle), azimuth: Double(gesture.azimuthAngle(in: self)))
+                return
+            case .mouse:
+                break
+            }
             let at = sendPointer(.move, at: gesture.location(in: self), clamped: true)
             if hoverIsPencil { setOwnPointer(at, .pencil) } else { setOwnPointer(nil, .none) }
         default:
+            // The tip landed, or the Pencil left: which, a moment later (`leaveCheck`).
+            if hoverIsPencil { pencilHoverEnded() }
             hoverIsPencil = false
         }
+    }
+
+    // MARK: - The Pencil as a pen
+    //
+    // What the touch and hover callbacks below do with a Pencil in pen mode, apart from reading the
+    // touch: each returns true when it took the event as a pen's (kind 45), and false when the
+    // stroke is the mouse's and the callback goes on as before. DEBUG's `-SillInputScript` calls
+    // them too, with readings of its own.
+
+    /// A pen's hover at `p` (nil with no picture to place it in), with its angles, once
+    /// `PenStrokes.hover` has said it is one. The arrow shows where it hovers, in the Mac cursor's
+    /// shape (`.penHover`: a drawing app's brush outline), until the tip lands.
+    private func pencilHover(_ p: (x: Double, y: Double)?, altitude: Double, azimuth: Double) {
+        guard let p else { return }
+        pen.send(PenStrokes.message(PenInput.hover, PenStrokes.Reading(x: p.x, y: p.y, pressure: nil, altitude: altitude, azimuth: azimuth,
+                                                                      time: ProcessInfo.processInfo.systemUptime)))
+        // The brush outline only with its switch (Brush Outline While Hovering); else nothing under the
+        // hovering Pencil, as under one that is the mouse.
+        setOwnPointer(CGPoint(x: p.x, y: p.y), pen.settings().showsOutline(penMode: true) ? .penHover : .pencil)
+    }
+
+    /// The hover ended: the tip landed, or the Pencil left. Which, a moment later (`leaveCheck`).
+    private func pencilHoverEnded() {
+        penStrokes.hoverEnded(now: ProcessInfo.processInfo.systemUptime)
+        leaveCheck()
+    }
+
+    /// The Pencil's tip landed, at `time`: fingers say nothing from here (a resting palm), whichever
+    /// way the stroke goes. As a pen: the down with its pressure and tilt. A down off the picture
+    /// (no `reading`) is no down, as for the mouse; the Mac then takes the stroke's moves as a
+    /// hover's.
+    private func pencilDown(_ reading: PenStrokes.Reading?, at time: TimeInterval) -> Bool {
+        pen.touching(true, time)
+        guard penStrokes.touchBegan(penMode: pen.asPen(), at: time) == .pen else { return false }
+        // Smooth Pencil Lines, read as the stroke begins: its moves through the filter, never its down or up.
+        penSmoothing = pen.settings().smooths(penMode: true)
+            ? PenSmoothing(aspect: videoSize.width > 0 ? Double(videoSize.height / videoSize.width) : 1) : nil
+        guard let reading else { return true }
+        penSmoothing?.begin(reading)
+        pen.send(PenStrokes.message(PenInput.down, reading))
+        setOwnPointer(CGPoint(x: reading.x, y: reading.y), .pencil)
+        return true
+    }
+
+    /// The tip moved: every reading since the last callback (the Pencil reports 240 a second, a
+    /// callback comes once a frame), oldest first, so a stroke loses none.
+    private func pencilMoved(_ readings: [PenStrokes.Reading]) -> Bool {
+        guard penStrokes.stroke == .pen else { return false }
+        let sent = penSmoothing == nil ? readings : readings.map { penSmoothing!.smooth($0) }
+        for message in PenStrokes.moves(sent, since: penStrokes.strokeBegan) { pen.send(message) }
+        if let last = readings.last { setOwnPointer(CGPoint(x: last.x, y: last.y), .pencil) }
+        return true
+    }
+
+    /// The tip lifted (`PenInput.up`) or the stroke was taken away (`PenInput.cancel`), at `time`. As
+    /// a pen: its end where the tip was, without pressure; with no picture to place it in, a cancel
+    /// alone, which lets the button up where the Mac's pointer is.
+    private func pencilUp(_ reading: PenStrokes.Reading?, at time: TimeInterval, as phase: String) -> Bool {
+        pen.touching(false, time)
+        let began = penStrokes.strokeBegan
+        guard penStrokes.touchEnded(now: time) == .pen else { return false }
+        penSmoothing = nil
+        if var reading {
+            reading.pressure = nil
+            pen.send(PenStrokes.message(phase, reading, since: began))
+            setOwnPointer(CGPoint(x: reading.x, y: reading.y), .pencil)
+        } else {
+            pen.send(PenInput(phase: PenInput.cancel))
+        }
+        leaveCheck()
+        return true
+    }
+
+    /// `PenStrokes.leaveDelay` after the Pencil stopped touching or hovering: tells the Mac it left,
+    /// unless it is doing either again by then (a hover ends as the tip lands and begins as it lifts).
+    private func leaveCheck() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + PenStrokes.leaveDelay + 0.01) { [weak self] in
+            guard let self, self.penStrokes.leaveDue(now: ProcessInfo.processInfo.systemUptime) else { return }
+            self.pen.send(PenInput(phase: PenInput.leave))
+        }
+    }
+
+    /// One reading of a Pencil touch: where its tip is in the frame (nil off the picture when not
+    /// `clamped`, as a tap there is no click), its force and its angles.
+    private func reading(of touch: UITouch, clamped: Bool) -> PenStrokes.Reading? {
+        guard let p = normalized(touch.preciseLocation(in: self), clamped: clamped) else { return nil }
+        return PenStrokes.Reading(x: p.x, y: p.y,
+                                  pressure: PenStrokes.pressure(force: Double(touch.force), maximum: Double(touch.maximumPossibleForce)),
+                                  altitude: Double(touch.altitudeAngle), azimuth: Double(touch.azimuthAngle(in: self)),
+                                  time: touch.timestamp)
     }
 
     // MARK: - Pencil
@@ -887,6 +1116,49 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
         guard let touch = Self.pointerTouch(in: touches) else {
             super.touchesBegan(touches, with: event); return
         }
+        pointerBegan(touch, with: event)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = Self.pointerTouch(in: touches) else {
+            super.touchesMoved(touches, with: event); return
+        }
+        pointerMoved(touch, with: event)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = Self.pointerTouch(in: touches) else {
+            super.touchesEnded(touches, with: event); return
+        }
+        pointerEnded(touch)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = Self.pointerTouch(in: touches) else {
+            super.touchesCancelled(touches, with: event); return
+        }
+        pointerCancelled(touch)
+    }
+
+    /// Trackpad mode (TouchMode, #178): the trackpad over the picture hands on the Apple Pencil's touches and a
+    /// connected trackpad's or mouse's clicks, which land on it and not here (`TrackpadSurface.pointerTouch`). They
+    /// are the pointer's here as in Direct Touch: the Pencil clicks and drags where it touches, a trackpad's click
+    /// where iPadOS's pointer is (TouchMode.taker), each through the path of this view's own touches below.
+    func takePointerTouch(_ phase: UITouch.Phase, _ touch: UITouch, with event: UIEvent?) {
+        guard touch.type == .pencil || touch.type == .indirectPointer else { return }
+        switch phase {
+        case .began:
+            momentum.stop()
+            pointerBegan(touch, with: event)
+        case .moved: pointerMoved(touch, with: event)
+        case .ended: pointerEnded(touch)
+        case .cancelled: pointerCancelled(touch)
+        default: break
+        }
+    }
+
+    private func pointerBegan(_ touch: UITouch, with event: UIEvent?) {
+        if touch.type == .pencil, pencilDown(reading(of: touch, clamped: false), at: touch.timestamp) { return }
         let point = touch.location(in: self)
         guard let at = sendPointer(.move, at: point, clamped: false) else { return }
         ownPointer(at, for: touch)
@@ -896,26 +1168,21 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
         sendPointer(pointerButtonIsSecondary ? .rightDown : .leftDown, at: point, clamped: false)
     }
 
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = Self.pointerTouch(in: touches) else {
-            super.touchesMoved(touches, with: event); return
-        }
+    private func pointerMoved(_ touch: UITouch, with event: UIEvent?) {
+        if touch.type == .pencil,
+           pencilMoved((event?.coalescedTouches(for: touch) ?? [touch]).compactMap({ reading(of: $0, clamped: true) })) { return }
         // A move while the button is down is a drag on the host's side.
         if let at = sendPointer(.move, at: touch.location(in: self), clamped: true) { ownPointer(at, for: touch) }
     }
 
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = Self.pointerTouch(in: touches) else {
-            super.touchesEnded(touches, with: event); return
-        }
+    private func pointerEnded(_ touch: UITouch) {
+        if touch.type == .pencil, pencilUp(reading(of: touch, clamped: true), at: touch.timestamp, as: PenInput.up) { return }
         if let at = sendPointer(pointerButtonIsSecondary ? .rightUp : .leftUp, at: touch.location(in: self), clamped: true) { ownPointer(at, for: touch) }
         pointerButtonIsSecondary = false
     }
 
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = Self.pointerTouch(in: touches) else {
-            super.touchesCancelled(touches, with: event); return
-        }
+    private func pointerCancelled(_ touch: UITouch) {
+        if touch.type == .pencil, pencilUp(reading(of: touch, clamped: true), at: touch.timestamp, as: PenInput.cancel) { return }
         // Never leave the button stuck down.
         if let at = sendPointer(pointerButtonIsSecondary ? .rightUp : .leftUp, at: touch.location(in: self), clamped: true) { ownPointer(at, for: touch) }
         pointerButtonIsSecondary = false
@@ -965,7 +1232,8 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     //     typed character therefore goes out as a raw `.key` down/up carrying the latched bits
     //     (⌘S), not as `.text`, which is the same split the hardware-key path makes below.
     //
-    // Either way the latch is spent afterwards: it is a one-shot, like a sticky key.
+    // Either way the latch is spent afterwards: it is a one-shot, like a sticky key, but for what is
+    // locked on the key row (Hold to Lock Modifiers, ModifierLock), which stays for every key after.
 
     func insertText(_ text: String) {
         Self.textinput("insertText \(text.debugDescription)" + (composition.isComposing ? " over the composition" : "")
@@ -1081,8 +1349,8 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     }
 
     private func consumeLatch() {
-        guard !latchedModifiers.isEmpty else { return }
-        latchedModifiers = []
+        guard let left = ModifierLock.used(latched: latchedModifiers, locked: lockedModifiers) else { return }
+        latchedModifiers = left
         onModifiersConsumed?()
     }
 
@@ -1118,6 +1386,8 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
                            + "; a hardware keyboard's characters: " + typingNote(keyTyping))
             #endif
             keyboardProxy?.became(self, automatic: askedAutomatic)
+            KeyboardFrameMonitor.shared.holds(self, true)
+            KeyboardFrameMonitor.shared.modeChanged(to: textInputMode?.primaryLanguage)
         } else {
             applyInputViews(automatic: before)
         }
@@ -1130,6 +1400,7 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
             releaseForwardedKeys()
             commitComposition("resigned")
             keyboardProxy?.resigned(self)
+            KeyboardFrameMonitor.shared.holds(self, false)
         }
         return resigned
     }
@@ -1138,6 +1409,36 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     /// shows no software keyboard, even for a keyboard it counts as gone a moment before GameController
     /// does) and no assistant groups; the system keyboard and its groups for the person's own.
     override var inputView: UIView? { holdsForHardwareKeyboard ? emptyInputView : nil }
+
+    #if DEBUG
+    /// `-SillTallKeyboard N` (the harness's; ContentView's contract): a band N pt tall over the software
+    /// keyboard, as this view's input accessory view, so UIKit's keyboard is N pt taller and its reports say
+    /// so, as a third-party keyboard with a bar of its own would be (a simulator installs none): a phone's
+    /// rows then have a taller keyboard to stay above (PhoneKeyboardLift). It says it is a stand-in, for the
+    /// photos. Never while the hardware keyboard holds the keyboard (nothing is drawn then).
+    private lazy var tallKeyboardStandIn: UIView? = {
+        let height = UserDefaults.standard.double(forKey: "SillTallKeyboard")
+        guard height > 0 else { return nil }
+        let band = UIView(frame: CGRect(x: 0, y: 0, width: 0, height: height))
+        band.autoresizingMask = [.flexibleWidth]
+        band.backgroundColor = .systemGray3
+        let label = UILabel(frame: band.bounds)
+        label.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        label.text = "Stand-in: a keyboard \(Int(height)) pt taller"
+        label.font = .systemFont(ofSize: 13, weight: .medium)
+        label.textColor = .label
+        label.textAlignment = .center
+        band.addSubview(label)
+        return band
+    }()
+
+    override var inputAccessoryView: UIView? { holdsForHardwareKeyboard ? nil : tallKeyboardStandIn }
+    #endif
+
+    /// An input method is composing here (marked text): KeyboardFrameMonitor reloads no input views then.
+    var isComposingText: Bool { composition.isComposing }
+
+
 
     private func applyInputViews(automatic: Bool) {
         holdsForHardwareKeyboard = automatic
@@ -1171,87 +1472,102 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
         return command
     }
 
-    /// This view takes Esc: it is first responder (it holds the keyboard), and no EscapeKey is on screen
-    /// in its window (the tour, the pairing overlay, the Settings panel, whose Esc closes them). Only its
-    /// own window's: Settings open in another Sill window, behind this one, never sees a key pressed
-    /// here. A leaf view is in the responder chain only while it is first responder, so this says again
-    /// what the chain does.
+    /// Key commands for the `⌘` shortcuts of `ForwardedKeys.shortcutCommandKeys` (`⌘W`, `⌘C`, `⌘V`, `⌘X`,
+    /// `⌘Z`, `⌘A`, `⌘F`, `⌘,` and the rest), each with the eight combinations of ⇧, ⌃ and ⌥, asking for
+    /// priority over the focus and text-editing systems: on a Mac running the iPad app, whose own menu bar
+    /// may take them before `pressesBegan` (issue #129; `claimsShortcuts`). Sent once through
+    /// `ForwardedKeys.commanded`, whichever channel delivers the press. No title: in no menu and no list
+    /// of shortcuts. No automatic localization or mirroring: a command fires only for the character it
+    /// names, the one `shortcutCommandKeys` gives a key for, never for another key UIKit would move it to
+    /// on a layout without that character.
+    private static let shortcutCommands: [UIKeyCommand] = ForwardedKeys.shortcutCommandKeys.flatMap { entry in
+        (0..<8).map { mask in
+            var flags: UIKeyModifierFlags = [.command]
+            for (bit, flag) in [UIKeyModifierFlags.shift, .control, .alternate].enumerated() where mask & (1 << bit) != 0 {
+                flags.insert(flag)
+            }
+            let command = UIKeyCommand(input: entry.input, modifierFlags: flags,
+                                       action: #selector(InputOverlayView.shortcutKeyCommand(_:)))
+            command.wantsPriorityOverSystemBehavior = true
+            command.allowsAutomaticLocalization = false
+            command.allowsAutomaticMirroring = false
+            return command
+        }
+    }
+
+    /// Whether this view claims the `⌘` shortcuts with key commands (`shortcutCommands`): on a Mac running
+    /// the iPad app with Send ⌘ Shortcuts to ‹Mac› on (MacKeyCommands, Settings › This iPad › Keys, on unless
+    /// turned off), read at each ask, so the switch acts at once. On an iPad they reach `pressesBegan` as they
+    /// are (docs/menu-bar-plan.md, "Why the device never registers the Mac's shortcuts as key commands"), which
+    /// keeps the key pressed and the Mac's own repeat for a held one. DEBUG `-SillMacKeyCommands 0|1` says so
+    /// for a run instead, over the switch and on an iPad too, so a Mac can show which channel takes each
+    /// shortcut with them and without them (the `hwkey:` lines); the console says which at the first ask and
+    /// at each change.
+    private static var claimsShortcuts: Bool {
+        let claims = MacKeyCommands.claims(isiOSAppOnMac: ProcessInfo.processInfo.isiOSAppOnMac,
+                                           switchOn: MacKeyCommands.on(stored: UserDefaults.standard.object(forKey: MacKeyCommands.key)),
+                                           override: keyCommandsSaid)
+        #if DEBUG
+        if claims != claimsSaid {
+            claimsSaid = claims
+            print("keyboard: the ⌘ shortcuts' key commands " + (claims ? "on" : "off")
+                  + (ProcessInfo.processInfo.isiOSAppOnMac ? " (a Mac running the iPad app)" : " (not a Mac)")
+                  + (keyCommandsSaid != nil ? ", as -SillMacKeyCommands says" : ProcessInfo.processInfo.isiOSAppOnMac
+                     ? ", as Send ⌘ Shortcuts says" : ""))
+        }
+        #endif
+        return claims
+    }
+
+    #if DEBUG
+    /// DEBUG `-SillMacKeyCommands 0|1`, read at each ask: the commands off or on for a run, whatever the switch says.
+    private static var keyCommandsSaid: Bool? { UserDefaults.standard.string(forKey: "SillMacKeyCommands").map { $0 == "1" } }
+    /// What the console last said of `claimsShortcuts`, so it speaks at the first ask and at each change only.
+    private static var claimsSaid: Bool?
+    #else
+    private static var keyCommandsSaid: Bool? { nil }
+    #endif
+
+    /// This view takes Esc and priority `⌘` shortcuts: it is first responder (it holds the keyboard), and
+    /// no EscapeKey is on screen in its window (the tour, the pairing overlay, the Settings panel, whose
+    /// Esc closes them). Only its own window's: Settings open in another Sill window, behind this one,
+    /// never sees a key pressed here. A leaf view is in the responder chain only while it is first
+    /// responder, so this says again what the chain does.
     private var takesEscape: Bool { isFirstResponder && !composition.isComposing && !EscapeKey.onScreen(in: window) }
 
     override var keyCommands: [UIKeyCommand]? {
-        var commands = super.keyCommands ?? []
-        if takesEscape { commands += Self.escapeCommands }
-        if takesImmersiveToggle { commands.append(Self.immersiveCommand) }
-        return commands.isEmpty ? super.keyCommands : commands
+        guard takesEscape else { return super.keyCommands }
+        return (super.keyCommands ?? []) + Self.escapeCommands + (Self.claimsShortcuts ? Self.shortcutCommands : [])
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
         if action == #selector(InputOverlayView.escapeKeyCommand(_:)) { return takesEscape }
-        if action == #selector(InputOverlayView.immersiveKeyCommand(_:)) { return takesImmersiveToggle }
+        // A ⌘ shortcut's command only while the commands are claimed: Send ⌘ Shortcuts turned off acts at once,
+        // even on a command UIKit still holds from before.
+        if action == #selector(InputOverlayView.shortcutKeyCommand(_:)) { return takesEscape && Self.claimsShortcuts }
         return super.canPerformAction(action, withSender: sender)
-    }
-
-    // MARK: Immersive's shortcut (docs/immersive-plan.md)
-
-    /// ⌃⌥⌘B shows or hides the bar while Immersive applies, and never reaches the Mac (R5). Two ways
-    /// in, as Esc's: this command, with priority over the system's own handling and titled for the
-    /// ⌘ list and the menu bar, and `pressesBegan` (`takeImmersiveToggle`), whichever comes first;
-    /// one press toggles once. While Immersive does not apply the chord is the Mac's like any other.
-    private static let immersiveCommand: UIKeyCommand = {
-        let command = UIKeyCommand(title: "Show or Hide the Sill Bar", action: #selector(InputOverlayView.immersiveKeyCommand(_:)),
-                                   input: "b", modifierFlags: [.control, .alternate, .command])
-        command.wantsPriorityOverSystemBehavior = true
-        return command
-    }()
-
-    /// This view takes the chord: it holds the keyboard and Immersive applies.
-    private var takesImmersiveToggle: Bool { isFirstResponder && keyboardProxy?.immersiveActive == true }
-
-    /// The chord's keys taken from pressesBegan, so their ups are taken too.
-    private var immersiveKeysDown: Set<UInt16> = []
-    /// When the chord last toggled, so the command and pressesBegan never both do for one press.
-    private var immersiveToggledAt: TimeInterval = -1
-
-    @objc private func immersiveKeyCommand(_ command: UIKeyCommand) {
-        guard takesImmersiveToggle else { return }
-        toggleImmersive(via: "keyCommand")
-    }
-
-    private func toggleImmersive(via channel: String) {
-        let now = ProcessInfo.processInfo.systemUptime
-        guard now - immersiveToggledAt > 0.2 else {
-            Self.hwkey(ImmersivePolicy.toggleUsage, down: true, via: channel, to: "the bar's shortcut, already toggled")
-            return
-        }
-        immersiveToggledAt = now
-        Self.hwkey(ImmersivePolicy.toggleUsage, down: true, via: channel, to: "the bar's shortcut")
-        keyboardProxy?.immersiveToggle?()
-    }
-
-    /// The presses that are not Immersive's chord: the chord itself (down, and later its up) toggles
-    /// the bar here and goes no further, while Immersive applies.
-    private func takeImmersiveToggle(_ presses: Set<UIPress>, down: Bool) -> Set<UIPress> {
-        guard down ? takesImmersiveToggle : !immersiveKeysDown.isEmpty else { return presses }
-        return presses.filter { press in
-            guard let key = press.key else { return true }
-            let usage = UInt16(key.keyCode.rawValue)
-            if down {
-                guard ImmersivePolicy.isToggle(usage: usage, modifiers: UInt64(key.modifierFlags.rawValue)) else { return true }
-                immersiveKeysDown.insert(usage)
-                toggleImmersive(via: "pressesBegan")
-                return false
-            }
-            return immersiveKeysDown.remove(usage) == nil
-        }
     }
 
     /// Esc to the Mac, down and up at once with the command's modifiers, through `ForwardedKeys` as a
     /// pressed key goes; nothing when its press came first (its own up follows).
     @objc private func escapeKeyCommand(_ command: UIKeyCommand) {
+        sendKeyCommand(usage: HIDKey.escape, modifiers: UInt64(command.modifierFlags.rawValue))
+    }
+
+    /// A `⌘` shortcut to the Mac (#129), down and up at once with the command's modifiers, as the key a US
+    /// keyboard types its character with (`ForwardedKeys.shortcutCommandKeys`), through `ForwardedKeys` as
+    /// a pressed key goes; nothing when its press came first (its own key, and its own up, follow).
+    @objc private func shortcutKeyCommand(_ command: UIKeyCommand) {
+        guard let usage = ForwardedKeys.shortcutUsage(forInput: command.input) else { return }
+        sendKeyCommand(usage: usage, modifiers: UInt64(command.modifierFlags.rawValue),
+                       via: "keyCommand \"\(command.input ?? "")\"")
+    }
+
+    /// A key command's key to the Mac, down and up at once; `via`, the channel the `hwkey:` line names.
+    private func sendKeyCommand(usage: UInt16, modifiers: UInt64, via channel: String = "keyCommand") {
         guard takesEscape else { return }
-        let modifiers = UInt64(command.modifierFlags.rawValue)
-        let events = forwarded.commanded(HIDKey.escape, modifiers: modifiers, at: ProcessInfo.processInfo.systemUptime)
-        Self.hwkey(HIDKey.escape, down: true, via: "keyCommand", modifiers: modifiers,
+        let events = forwarded.commanded(usage, modifiers: modifiers, at: ProcessInfo.processInfo.systemUptime)
+        Self.hwkey(usage, down: true, via: channel, modifiers: modifiers,
                    to: events.isEmpty ? "already down through pressesBegan" : "to the Mac")
         guard !events.isEmpty else { return }
         setOwnPointer(nil, .none)
@@ -1300,7 +1616,8 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     //     on the host) and its own layout and dead keys make the characters. Always: what the text path
     //     never delivers, the arrows, escape, the function keys, home/end/page up/down, forward delete, ⌘,
     //     ⌃ and ⌥ themselves, *any* key while command, control or option is held, because those
-    //     combinations are shortcuts (⌘S, ⌃A, ⌥←) and never reach `insertText`, and return and tab with
+    //     combinations are shortcuts (⌘S, ⌃A, ⌥←) and never reach `insertText` (but for ⌥ with an ISO
+    //     keyboard's extra key to a Mac without them, below: ForwardedKeys.isoTyped), and return and tab with
     //     shift, which the text path would hand over as a bare "\n" and "\t" (⇧Return a plain Return on
     //     the Mac). And while the Mac types the characters (`KeyTyping.keys`: it says it repeats held keys,
     //     the keyboard selected on the iPad types the Latin alphabet directly, nothing is composed and no
@@ -1314,7 +1631,9 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     //     iPadOS's text system types them (`KeyTyping.text`: a Mac from before key repeat, a keyboard in
     //     another script, an input method's, while the key row has a modifier latched), with or without
     //     shift, and return and tab without it, and the few character keys no Sill for Mac has (the
-    //     keypad, the ISO keyboards' extra keys) and Caps Lock whoever types. Those arrive already
+    //     keypad, the ISO keyboards' extra keys) and Caps Lock whoever types, and ⌥ with those ISO keys for
+    //     a Mac that has not said it has them (`macHasISOKeys`: a Spanish keyboard's ⌥º, the backslash,
+    //     which a Mac before them dropped as a key). Those arrive already
     //     composed — shifted, dead-keyed, chosen from an input method's candidates, dictated — which is
     //     exactly what we want to send as `.text`, as iPadOS types it: the Mac never repeats a key the
     //     text system takes (iPadOS types a held letter once, and repeats Delete and Space itself). While
@@ -1337,11 +1656,6 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     /// off unless turned on, read at each stroke, never sent. Needs the Mac to take gestures.
     static let trackpadControlSwipeKey = "Sill.trackpadControlSwipe"
     static var trackpadControlSwipe: Bool { UserDefaults.standard.bool(forKey: trackpadControlSwipeKey) }
-    /// Pinch Behavior, Zoom App (Settings › This iPad): two fingers pinching the picture are sent to the
-    /// Mac as its own pinch (`.magnify`) instead of zooming the picture (StreamZoom). Off unless turned on,
-    /// read at each touch, never sent. The iPad's trackpad pinch (no touches) always goes to the Mac.
-    static let pinchZoomsMacKey = "Sill.pinchZoomsMac"
-    static var pinchZoomsMac: Bool { UserDefaults.standard.bool(forKey: pinchZoomsMacKey) }
     static let reverseTrackpadScrollKey = "Sill.reverseTrackpadScroll"
     static var reverseTrackpadScroll: Bool { UserDefaults.standard.bool(forKey: reverseTrackpadScrollKey) }
     static let leftOptionAsCommandKey = "Sill.leftOptionAsCommand"
@@ -1383,7 +1697,8 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
                 continue
             }
             if down { forwarded.leftOptionAsCommand = Self.leftOptionAsCommand }
-            let outcome = down ? forwarded.pressed(usage, modifiers: modifiers, at: press.timestamp, typing: typing)
+            let isoKeys = down && macHasISOKeys()
+            let outcome = down ? forwarded.pressed(usage, modifiers: modifiers, at: press.timestamp, typing: typing, macHasISOKeys: isoKeys)
                                : forwarded.released(usage)
             switch outcome {
             case .send(let event):
@@ -1394,7 +1709,8 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
             case .text:
                 unhandled.insert(press)
                 Self.hwkey(usage, down: down, via: channel, modifiers: modifiers, to: "the text system's",
-                           note: down ? typingNote(typing) : nil)
+                           note: !down ? nil : ForwardedKeys.isoTyped(usage, modifiers: modifiers, macHasISOKeys: isoKeys)
+                               ? "iPadOS types it: this Mac has no key for it (keyRepeat under 2)" : typingNote(typing))
             case .swallow:
                 Self.hwkey(usage, down: down, via: channel, modifiers: modifiers, to: "the key command sent it")
             }
@@ -1424,8 +1740,6 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
             super.pressesBegan(presses, with: event)
             return
         }
-        let presses = takeImmersiveToggle(presses, down: true)
-        guard !presses.isEmpty else { return }
         let unhandled = forward(presses, down: true, via: "pressesBegan", typing: typing)
         if !unhandled.isEmpty { super.pressesBegan(unhandled, with: event) }
     }
@@ -1457,8 +1771,6 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     #endif
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        let presses = takeImmersiveToggle(presses, down: false)
-        guard !presses.isEmpty else { return }
         let unhandled = forward(presses, down: false, via: "pressesEnded")
         if !unhandled.isEmpty { super.pressesEnded(unhandled, with: event) }
     }
@@ -1466,8 +1778,6 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     /// A press cancelled (the app going to the background, the keyboard disconnected): its key comes
     /// up on the Mac as if released, so neither it nor a modifier stays down there.
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        let presses = takeImmersiveToggle(presses, down: false)
-        guard !presses.isEmpty else { return }
         let unhandled = forward(presses, down: false, via: "pressesCancelled")
         if !unhandled.isEmpty { super.pressesCancelled(unhandled, with: event) }
     }
@@ -1618,7 +1928,7 @@ extension InputOverlayView {
 
     /// The top middle of the picture, where the composition shows.
     private var compositionAnchor: CGRect {
-        let rect = HEVCDisplayView.videoRect(in: bounds, videoSize: videoSize)
+        let rect = videoRect
         let area = rect.width > 0 ? rect : bounds
         return CGRect(x: area.midX, y: area.minY + 16, width: 0, height: 0)
     }
@@ -1626,6 +1936,9 @@ extension InputOverlayView {
     /// The keyboard just switched (⌃Space, the Globe key): its name, for a second. Not Emoji's or
     /// dictation's, which are no keyboard typed with (TextInputRules.isKeyboard).
     @objc func inputModeChanged() {
+        // A switch while the keyboard is up, the emoji key's too (its input mode unchanged): the keyboard is
+        // read again (KeyboardFrameMonitor).
+        if isFirstResponder { KeyboardFrameMonitor.shared.modeChanged(to: textInputMode?.primaryLanguage) }
         Self.textinput("the keyboard is now " + (textInputMode?.primaryLanguage ?? "unknown") + (isFirstResponder ? "" : " (not first responder)")
                        + "; a hardware keyboard's characters: " + typingNote(keyTyping))
         guard isFirstResponder, !composition.isComposing, let language = textInputMode?.primaryLanguage,
@@ -1692,11 +2005,6 @@ final class InputOverlayProxy {
     /// The person's own keyboard came up or went: the Keyboard button lights, the tour counts it.
     /// The hardware keyboard's holding never calls it.
     var onOwnChange: ((Bool) -> Void)?
-    /// Immersive applies (StreamScreen, docs/immersive-plan.md): the input view takes ⌃⌥⌘B and the top
-    /// edge's swipe for the bar, through these, instead of sending them to the Mac.
-    var immersiveActive = false
-    var immersiveToggle: (() -> Void)?
-    var immersiveEdge: (() -> Void)?
 
     /// The Keyboard button (and the portrait key row's keyboard cap).
     func toggleKeyboard() { change("the Keyboard button") { $0.toggled() } }
@@ -1788,7 +2096,9 @@ final class HardwareKeyboardMonitor: ObservableObject {
     @Published private(set) var attached: Bool
 
     private init() {
-        attached = Self.override ?? (GCKeyboard.coalesced != nil)
+        attached = HardwareKeyboardPolicy.isAttached(coalesced: GCKeyboard.coalesced != nil,
+                                                     isiOSAppOnMac: ProcessInfo.processInfo.isiOSAppOnMac,
+                                                     override: Self.override)
         let center = NotificationCenter.default
         center.addObserver(forName: .GCKeyboardDidConnect, object: nil, queue: .main) { [weak self] _ in self?.connected(true) }
         center.addObserver(forName: .GCKeyboardDidDisconnect, object: nil, queue: .main) { [weak self] _ in self?.connected(false) }
@@ -1803,8 +2113,11 @@ final class HardwareKeyboardMonitor: ObservableObject {
               + (Self.override.map { " (-SillHardwareKeyboard \($0 ? 1 : 0) keeps it \($0 ? "attached" : "gone"))" } ?? ""))
         if now { installProbe() }
         #endif
-        guard Self.override == nil, now != attached else { return }
-        attached = now
+        let effective = HardwareKeyboardPolicy.isAttached(coalesced: now,
+                                                          isiOSAppOnMac: ProcessInfo.processInfo.isiOSAppOnMac,
+                                                          override: Self.override)
+        guard effective != attached else { return }
+        attached = effective
     }
 
     private static var override: Bool? {
@@ -1830,6 +2143,455 @@ final class HardwareKeyboardMonitor: ObservableObject {
     #endif
 }
 
+/// Where the software keyboard is: as UIKit reports it (`frame`, the end frame of its notifications, in
+/// the screen's coordinates, the stream screen's window filling its screen; nil while none is up), and as
+/// Sill read it (`read`). The inner display's stand-in for the rows follows the glass (#215,
+/// DuoPosture.keyboardStandIn). In the laptop pose iOS 27.1 reports every keyboard as the whole lower page
+/// (0, 455.5, 669×495.5 on the Duo), whatever it draws at the foot (English from 555, emoji and Pinyin from
+/// 506). Two ways to read where it is drawn (the iOS 27.1 simulator, 2026-11-11):
+/// - A look (DuoPosture.keyboardLook): the keyboard's own views in the scene's other window (a container
+///   and the remote keyboard's placeholder, found by geometry, never by class) sit where the keyboard is,
+///   updated as UIKit posts each show and switch, so a look inside that report decides as fast as the report
+///   (a show inside its own animation; a switch 55–190 ms after UITextInputMode's notification). It costs
+///   nothing and changes nothing, so the emoji search stays open. Undocumented structure: checked for
+///   geometry, and replaced by a reload where it tells nothing or is off.
+/// - A reload (`reloadInputViews`, nothing else changed): UIKit then reports the keyboard up as its begin
+///   frame, exactly, with no animation and no hide (DuoPosture.keyboardReportIsReading). But it closes the
+///   emoji search if that is open, and from then on UIKit posts no report of its own at a switch and the
+///   keyboard's views are the page too (looks tell nothing until the keyboard goes): so only when a look
+///   tells nothing (something else reloaded the input views: Sill's own hold for a hardware keyboard, say),
+///   when a switch brings no report within DuoPosture.keyboardSwitchReportWait (the emoji search left, two
+///   keyboards of one height), or when looks are off (a switch's report put the keyboard left elsewhere than
+///   the last look did: around the emoji search; or the screen folded) and the look leaves the row room,
+///   which the emoji search never does. Reloads follow DuoPosture.keyboardReadDelays.
+/// Until the keyboard is first put away after Sill opens, looks tell; after that (and after any reload) iOS
+/// posts no report of its own at a switch and the views are the page, and only reloads tell (the iOS 27.1
+/// simulator, 2026-11-11: this is what left the toggle over the English keyboard in 4e9f412, which waited
+/// for that report). So Sill also assumes at once what its last readings say (DuoPosture.KeyboardHints,
+/// kept across launches, filled only by readings): at a show the mode's letters keyboard; at a switch to
+/// another input mode its letters keyboard; within one mode the other keyboard from the letters one and the
+/// letters keyboard from anything else; and the reloads that follow correct it. After a fold the reload's
+/// report goes on giving the other pose's keyboard for about a second (DuoPosture.keyboardReadingIsStale):
+/// those readings are skipped, and nothing stands in until a true one.
+/// The reading is kept until another differs (a reading equal to what is on screen changes nothing on
+/// screen); it is forgotten only when the keyboard goes. Only while the stream screen wants readings
+/// (`setWantsReadings`: the Duo's inner display in the laptop pose with the person's keyboard up), never a
+/// reload while an input method composes, at most `reloadsPer10s` reloads; off the Duo nothing changes.
+/// Every notification counts, the will and the did: on fresh simulators a will-change went unheard now and
+/// then. A change of `frame`, and a look made with it, are published inside the keyboard's own animation,
+/// so what follows them moves with it. Started by the first stream screen (`StreamScreen`), so it outlives a
+/// rotation. Main thread.
+final class KeyboardFrameMonitor: ObservableObject {
+    static let shared = KeyboardFrameMonitor()
+    @Published private(set) var frame: CGRect? = nil
+    /// The keyboard as Sill last read it (a look or a reload's report), until the keyboard goes.
+    @Published private(set) var read: CGRect? = nil
+    /// No reading yet and one on its way (a reload, after a show where looks tell nothing): from the change
+    /// until the reading or DuoPosture.keyboardSettle, nothing stands in, so the toggle does not flash.
+    @Published private(set) var settling = false
+    /// Readings are wanted (the laptop pose with the person's keyboard up), as the stream screen last said:
+    /// until it says so, its first render there counts as settling.
+    @Published private(set) var readingsWanted = false
+    /// After a fold: the frame UIKit reported before it, which its reports go on giving for a while.
+    private var staleFrame: CGRect? = nil
+    private var staleUntil: Double = 0
+    /// The stream's input view while it holds the keyboard (first responder): the one a reload reloads.
+    private weak var holder: InputOverlayView?
+    private var wantsReadings = false
+    /// Where the stream screen's controls begin on the screen: whether a look leaves the row room.
+    private var controlsTop: CGFloat = 0
+    /// What is scheduled after the last change: looks, reloads, the wait for a switch's own report.
+    private var scheduled: [DispatchWorkItem] = []
+    private var reloadsStarted = false
+    /// The reload readings since the last change (one per reload answered), and the reading before it.
+    private var readings: [CGRect] = []
+    private var before: CGRect? = nil
+    private var reloadedAt: Double? = nil
+    private var reloadAnswered = false
+    private var settleEnd: DispatchWorkItem? = nil
+    /// The last look that told where the keyboard is, and whether looks are off this time the keyboard is up.
+    private var lastLook: CGRect? = nil
+    private var looksOff = false
+    /// UITextInputMode's notification came, and no report of the switch yet.
+    private var switchAwaitingReport = false
+    /// The input mode, and what came before the next reading (what it teaches, what to assume): a show, a
+    /// switch to another mode or within it; with the height read before it.
+    private var mode: String? = nil
+    private var cause: DuoPosture.KeyboardCause = .other
+    private var causeBefore: Double? = nil
+    /// The last readings of each keyboard (DuoPosture.KeyboardHints), kept across launches.
+    private var hints: DuoPosture.KeyboardHints = KeyboardFrameMonitor.loadHints()
+    private static let hintsKey = "Sill.keyboardHints"
+    /// The reading on screen is an assumption from the hints, until a reading replaces it.
+    private var predicted = false
+    private var changedAt: Double = 0
+    private var changeWhy = ""
+    /// The reloads of the last ten seconds: never more than `reloadsPer10s`, whatever the reports do (a
+    /// switch while only reloads tell makes up to eight).
+    private var recentReloads: [Double] = []
+    private static let reloadsPer10s = 40
+    /// `reloadsPer10s`; DEBUG `-SillKeyboardReloadCap N` another for a test (dense reloads under typing).
+    private static let reloadCap: Int = {
+        #if DEBUG
+        let cap = UserDefaults.standard.integer(forKey: "SillKeyboardReloadCap")
+        if cap > 0 { return cap }
+        #endif
+        return reloadsPer10s
+    }()
+
+    private static let hides: Set<Notification.Name> = [UIResponder.keyboardWillHideNotification, UIResponder.keyboardDidHideNotification]
+
+    private init() {
+        let center = NotificationCenter.default
+        for name in [UIResponder.keyboardWillShowNotification, UIResponder.keyboardDidShowNotification,
+                     UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardDidChangeFrameNotification]
+                    + Array(Self.hides) {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in self?.changed(note) }
+        }
+        center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.change("back to the front")
+        }
+    }
+
+    private static func now() -> Double { CACurrentMediaTime() }
+
+    /// The stream's input view took the keyboard (first responder) or let it go.
+    func holds(_ view: InputOverlayView, _ holding: Bool) {
+        if holding { holder = view } else if holder === view { holder = nil }
+    }
+
+    /// The stream screen wants readings (the Duo's inner display in the laptop pose, the person's keyboard
+    /// up), with its controls' top on the screen, or no longer does.
+    func setWantsReadings(_ wants: Bool, controlsTop: CGFloat) {
+        self.controlsTop = controlsTop
+        guard wants != wantsReadings else { return }
+        wantsReadings = wants
+        if readingsWanted != wants { readingsWanted = wants }
+        if wants { change("the laptop pose with the keyboard up") } else { forget() }
+    }
+
+    /// The stream screen's fold changed while it shows (a fold or an unfold): looks may be stale.
+    func poseChanged() {
+        if read != nil { looksOff = true }
+        staleFrame = frame
+        staleUntil = Self.now() + 2
+        change("a fold", kind: .fold)
+    }
+
+    /// UITextInputMode's notification: a switch while the keyboard is up (the 😀 key, ABC, the Globe key, the
+    /// emoji search), its input mode the same or not; also as the input view becomes first responder.
+    func modeChanged(to newMode: String?) {
+        if frame != nil {
+            cause = newMode != mode ? .modeChange : .sameMode
+            causeBefore = read.map { Double($0.height) }
+        }
+        mode = newMode
+        switchAwaitingReport = frame != nil
+        change("a switch (\(newMode ?? "no input mode"))", predict: frame != nil)
+    }
+
+    /// After a change: look now and a few times after; reload where looks cannot tell.
+    private func change(_ why: String, up: Bool? = nil, kind: DuoPosture.KeyboardChange = .other, predict: Bool = false) {
+        scheduled.forEach { $0.cancel() }
+        scheduled = []
+        reloadsStarted = false
+        readings = []
+        // The glass before the change: the last reading, never an assumption on screen.
+        if !predicted { before = read }
+        reloadedAt = nil
+        changeWhy = why
+        changedAt = Self.now()
+        guard wantsReadings, up ?? (frame != nil) else { stopSettling(); return }
+        let told = look()
+        if !told {
+            // Nothing to look at: assume at once what the last readings say (a show, a switch), and read.
+            if predict { assume(why) }
+            startReloads(kind)
+        }
+        for delay in DuoPosture.keyboardLookDelays {
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, !self.look() else { return }
+                self.startReloads(.other)
+            }
+            scheduled.append(item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+        if switchAwaitingReport {
+            let wait = DispatchWorkItem { [weak self] in
+                guard let self, self.switchAwaitingReport else { return }
+                self.switchAwaitingReport = false
+                #if DEBUG
+                print("keyboard: no report of the switch in \(DuoPosture.keyboardSwitchReportWait) s: reading by reloads")
+                #endif
+                self.startReloads(.other, now: true)
+            }
+            scheduled.append(wait)
+            DispatchQueue.main.asyncAfter(deadline: .now() + DuoPosture.keyboardSwitchReportWait, execute: wait)
+        }
+        #if DEBUG
+        print("keyboard: change: \(why)")
+        #endif
+    }
+
+    /// The keyboard's own views (DuoPosture.keyboardLook): true when they tell where it is; published unless
+    /// looks are off and this one leaves the row room (then reloads check it).
+    @discardableResult
+    private func look() -> Bool {
+        guard wantsReadings, frame != nil else { return false }
+        guard let screen = holder?.window?.screen.bounds,
+              let look = DuoPosture.keyboardLook(Self.keyboardViewFrames(holder?.window), reported: frame, screen: screen.size) else {
+            #if DEBUG
+            if UserDefaults.standard.bool(forKey: "SillKeyboardProbe"), let screen = holder?.window?.screen.bounds {
+                let wide = Self.keyboardViewFrames(holder?.window).filter { abs($0.width - screen.width) <= 1 && $0.height > 1 }
+                print("keyboard probe: a look told nothing; the views as wide as the screen: " + wide.map { Self.describe($0) }.joined(separator: "; "))
+            }
+            #endif
+            return false
+        }
+        if looksOff, DuoPosture.keyboardRowFits(glassTop: look.minY, controlsTop: controlsTop) {
+            if !reloadsStarted {
+                #if DEBUG
+                print("keyboard: a look \(Self.describe(look)) leaves the row room but looks are off: reading by reloads")
+                #endif
+                startReloads(.other, now: true)
+            }
+            return true
+        }
+        lastLook = look
+        learn(look)
+        if read != look {
+            read = look
+            #if DEBUG
+            print(String(format: "keyboard: looked: %@ (%.3f s after %@)", Self.describe(look), Self.now() - changedAt, changeWhy))
+            #endif
+        }
+        stopSettling()
+        return true
+    }
+
+    /// The keyboard the hints say a show or a switch brings, on screen at once until it is read
+    /// (DuoPosture.keyboardPrediction).
+    private func assume(_ why: String) {
+        guard let screen = holder?.window?.screen.bounds,
+              let height = DuoPosture.keyboardPrediction(cause: cause, current: read.map { Double($0.height) }, hints: hints,
+                                                          key: DuoPosture.keyboardHintKey(mode: mode, width: screen.width),
+                                                          widthKey: DuoPosture.keyboardWidthKey(screen.width)) else { return }
+        let assumed = CGRect(x: 0, y: screen.height - CGFloat(height), width: screen.width, height: CGFloat(height))
+        predicted = true
+        if read != assumed { read = assumed }
+        stopSettling()
+        #if DEBUG
+        print("keyboard: assumed \(Self.describe(assumed)) from the last readings (\(why))")
+        #endif
+    }
+
+    /// A reading (a look or a reload's report) teaches the hints what the keyboard after `cause` is.
+    private func learn(_ reading: CGRect) {
+        predicted = false
+        guard let width = holder?.window?.screen.bounds.width, cause != .other else { return }
+        let learned = DuoPosture.keyboardHints(hints, after: Double(reading.height), cause: cause, before: causeBefore,
+                                               key: DuoPosture.keyboardHintKey(mode: mode, width: width),
+                                               widthKey: DuoPosture.keyboardWidthKey(width))
+        if cause != .sameMode || !DuoPosture.sameKeyboard(Double(reading.height), causeBefore) { cause = .other }
+        guard learned != hints else { return }
+        hints = learned
+        if let data = try? JSONEncoder().encode(hints) { UserDefaults.standard.set(data, forKey: Self.hintsKey) }
+        #if DEBUG
+        print("keyboard: remembered: letters \(hints.letters), other \(hints.other)")
+        #endif
+    }
+
+    private static func loadHints() -> DuoPosture.KeyboardHints {
+        guard let data = UserDefaults.standard.data(forKey: hintsKey),
+              let hints = try? JSONDecoder().decode(DuoPosture.KeyboardHints.self, from: data) else { return DuoPosture.KeyboardHints() }
+        return hints
+    }
+
+    /// The frames, on the screen, of the views of the scene's windows other than `window` (the keyboard's),
+    /// outermost first; public properties only.
+    private static func keyboardViewFrames(_ window: UIWindow?) -> [CGRect] {
+        guard let window, let scene = window.windowScene else { return [] }
+        var frames: [CGRect] = []
+        for other in scene.windows where other !== window && !other.isHidden {
+            var level: [UIView] = other.subviews
+            for _ in 0..<6 {
+                var next: [UIView] = []
+                for view in level where !view.isHidden && view.alpha > 0 {
+                    frames.append(view.convert(view.bounds, to: nil))
+                    next.append(contentsOf: view.subviews)
+                }
+                level = next
+            }
+        }
+        return frames
+    }
+
+    private func startReloads(_ kind: DuoPosture.KeyboardChange, now: Bool = false) {
+        guard !reloadsStarted, wantsReadings, frame != nil else { return }
+        reloadsStarted = true
+        if read == nil, !settling {
+            settling = true
+            let end = DispatchWorkItem { [weak self] in self?.stopSettling() }
+            settleEnd = end
+            DispatchQueue.main.asyncAfter(deadline: .now() + DuoPosture.keyboardSettle(after: kind), execute: end)
+        }
+        let delays = Self.readDelays(kind)
+        let offset = now ? (delays.first ?? 0) : 0
+        for delay in delays {
+            let item = DispatchWorkItem { [weak self] in self?.reload(late: delay >= DuoPosture.keyboardLateRead) }
+            scheduled.append(item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0, delay - offset), execute: item)
+        }
+    }
+
+    private func forget() {
+        scheduled.forEach { $0.cancel() }
+        scheduled = []
+        reloadsStarted = false
+        readings = []
+        reloadedAt = nil
+        lastLook = nil
+        looksOff = false
+        switchAwaitingReport = false
+        predicted = false
+        before = nil
+        if read != nil { read = nil }
+        stopSettling()
+    }
+
+    private func stopSettling() {
+        settleEnd?.cancel()
+        settleEnd = nil
+        if settling { settling = false }
+    }
+
+    /// A reading by reload: UIKit reports the keyboard up now (`changed`). Early ones until a reading differs
+    /// from the glass before the change and one more confirms it (DuoPosture.keyboardReadsAgain); late ones
+    /// always.
+    private func reload(late: Bool) {
+        guard wantsReadings, frame != nil, let holder, holder.isFirstResponder else { return }
+        guard late || DuoPosture.keyboardReadsAgain(readings, before: before) else { return }
+        if holder.isComposingText {
+            #if DEBUG
+            print("keyboard: not reading while an input method composes")
+            #endif
+            return
+        }
+        let now = Self.now()
+        recentReloads = recentReloads.filter { now - $0 < 10 }
+        guard recentReloads.count < Self.reloadCap else {
+            #if DEBUG
+            print("keyboard: not reading: \(Self.reloadCap) reloads in ten seconds already")
+            #endif
+            return
+        }
+        recentReloads.append(now)
+        reloadedAt = now
+        reloadAnswered = false
+        #if DEBUG
+        print(String(format: "keyboard: reload %.3f s after %@", now - changedAt, changeWhy))
+        #endif
+        holder.reloadInputViews()
+    }
+
+    /// DuoPosture.keyboardReadDelays; DEBUG `-SillKeyboardReadDelays '1.5,3'` sets others for a test.
+    private static func readDelays(_ change: DuoPosture.KeyboardChange) -> [Double] {
+        #if DEBUG
+        if let list = UserDefaults.standard.string(forKey: "SillKeyboardReadDelays") {
+            return list.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        }
+        #endif
+        return DuoPosture.keyboardReadDelays(after: change)
+    }
+
+    private func changed(_ note: Notification) {
+        let info = note.userInfo ?? [:]
+        // Another app's keyboard (beside Sill on an iPad) covers none of Sill's screen.
+        if let local = info[UIResponder.keyboardIsLocalUserInfoKey] as? Bool, !local { return }
+        let hiding = Self.hides.contains(note.name)
+        let begin = info[UIResponder.keyboardFrameBeginUserInfoKey] as? CGRect
+        let end = info[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+        let now: CGRect? = hiding ? nil : end.flatMap { $0.height > 0 && !$0.isNull ? $0 : nil }
+        let at = Self.now()
+        let duration = (info[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0
+        let reading = DuoPosture.keyboardReportIsReading(at: at, reloadedAt: reloadedAt, hiding: hiding, animated: duration > 0,
+                                                         begin: begin)
+        #if DEBUG
+        // `-SillKeyboardProbe 1`: every notification as UIKit sends it (how the inner display's numbers
+        // were measured).
+        if UserDefaults.standard.bool(forKey: "SillKeyboardProbe") {
+            print(String(format: "keyboard probe %.3f: ", at) + "\(note.name.rawValue): begin \(Self.describe(begin)), "
+                  + "end \(Self.describe(end)); " + (reading ? "a reading" : "a change"))
+        }
+        #endif
+        if reading {
+            guard let begin, wantsReadings else { return }
+            if DuoPosture.keyboardReadingIsStale(begin, staleFrame: staleFrame, at: at, staleUntil: staleUntil) {
+                #if DEBUG
+                if !reloadAnswered { print("keyboard: a stale reading \(Self.describe(begin)) (the pose before the fold): reading on") }
+                #endif
+                reloadAnswered = true
+                return
+            }
+            if !reloadAnswered {
+                reloadAnswered = true
+                readings.append(begin)
+                #if DEBUG
+                print(String(format: "keyboard: read %@ (%.3f s after %@, %.0f ms after the reload)", Self.describe(begin),
+                             at - changedAt, changeWhy, (at - (reloadedAt ?? at)) * 1000))
+                #endif
+            }
+            learn(begin)
+            if read != begin { read = begin }
+            stopSettling()
+            return
+        }
+        if hiding {
+            forget()
+        } else if switchAwaitingReport {
+            switchAwaitingReport = false
+            if DuoPosture.keyboardLookIsOff(lastLook: lastLook, begin: begin) {
+                looksOff = true
+                #if DEBUG
+                print("keyboard: looks are off: UIKit put the keyboard left at \(Self.describe(begin)), the last look at \(Self.describe(lastLook))")
+                #endif
+            }
+        }
+        let wasUp = frame != nil
+        let update = {
+            if now != self.frame { self.frame = now }
+            if !hiding {
+                let did = note.name == UIResponder.keyboardDidShowNotification || note.name == UIResponder.keyboardDidChangeFrameNotification
+                let kind: DuoPosture.KeyboardChange = duration > 0 ? (did ? .animated : .animating(duration)) : .other
+                let coming = !wasUp
+                if coming { self.cause = .show; self.causeBefore = nil }
+                self.change(coming ? "the keyboard coming" : "a report Sill did not provoke", up: now != nil, kind: kind,
+                            predict: coming)
+            }
+        }
+        #if DEBUG
+        if now != frame { print("keyboard frame: " + (now.map { "top \(Self.points($0.minY)), \(Self.points($0.height)) pt tall" } ?? "none")) }
+        #endif
+        // Inside the keyboard's own animation: its frame, and a look made with it (the row comes with the keyboard).
+        if duration > 0 {
+            withAnimation(.easeOut(duration: duration)) { update() }
+        } else {
+            update()
+        }
+    }
+
+    #if DEBUG
+    private static func points(_ value: CGFloat) -> String {
+        abs(value - value.rounded()) < 0.01 ? "\(Int(value.rounded()))" : String(format: "%.1f", value)
+    }
+
+    static func describe(_ rect: CGRect?) -> String {
+        guard let rect else { return "none" }
+        return "\(points(rect.minX)),\(points(rect.minY)) \(points(rect.width))×\(points(rect.height))"
+    }
+    #endif
+}
+
 struct InputOverlay: UIViewRepresentable {
     let videoSize: CGSize
     let send: (InputEvent) -> Void
@@ -1839,19 +2601,26 @@ struct InputOverlay: UIViewRepresentable {
     /// The person's own keyboard is up (the proxy's `onOwnChange`): never the hardware keyboard's hold.
     @Binding var isKeyboardShown: Bool
     var latchedModifiers: KeyModifiers = []
+    var lockedModifiers: KeyModifiers = []
     var onModifiersConsumed: () -> Void = {}
     /// `StreamClient.sendGesture`; see `InputOverlayView.sendGesture`.
     var sendGesture: (TrackpadGestures.Gesture, Int) -> Bool = { _, _ in false }
+    /// `StreamClient.penLink`; see `InputOverlayView.pen`.
+    var pen = PenLink()
     /// Whether the session's Mac repeats a held key (`StreamClient.hostKeyRepeat`); see
     /// `InputOverlayView.macRepeatsKeys`.
     var macRepeatsKeys: () -> Bool = { false }
+    /// Whether the session's Mac takes a two-finger pinch and turn (`StreamClient.hostPinch`); see
+    /// `InputOverlayView.macTakesPinch`. Before `readZoom`, so the stream screens' calls end as they did.
+    var macTakesPinch: () -> Bool = { false }
+    /// Whether the session's Mac has the ISO keyboards' two extra keys (ISOKeys.macHasThem of
+    /// `StreamClient.hostKeyRepeat`); see `InputOverlayView.macHasISOKeys`.
+    var macHasISOKeys: () -> Bool = { false }
     /// The picture's zoom, kept by the stream screen (its StreamZoomModel, which ZoomedStreamView draws):
     /// read for every touch, written while two fingers pinch or move the picture. Nil keeps it in the
     /// view.
     var readZoom: (() -> StreamZoom)? = nil
     var writeZoom: ((StreamZoom) -> Void)? = nil
-    /// Whether the Mac takes a pinch (`StreamClient.hostMagnify`); see `InputOverlayView.magnifyAvailable`.
-    var magnifyAvailable: () -> Bool = { false }
 
     func makeUIView(context: Context) -> InputOverlayView {
         let view = InputOverlayView(frame: .zero)
@@ -1864,12 +2633,15 @@ struct InputOverlay: UIViewRepresentable {
         uiView.videoSize = videoSize
         uiView.send = send
         uiView.setOwnPointer = setOwnPointer
+        uiView.lockedModifiers = lockedModifiers
         uiView.latchedModifiers = latchedModifiers
         uiView.sendGesture = sendGesture
+        uiView.pen = pen
         uiView.macRepeatsKeys = macRepeatsKeys
+        uiView.macHasISOKeys = macHasISOKeys
         uiView.readZoom = readZoom
         uiView.writeZoom = writeZoom
-        uiView.magnifyAvailable = magnifyAvailable
+        uiView.macTakesPinch = macTakesPinch
         // Called straight from a UIKit text-input callback, never from inside a SwiftUI update,
         // so writing the binding here needs no hop.
         uiView.onModifiersConsumed = onModifiersConsumed
@@ -1878,6 +2650,38 @@ struct InputOverlay: UIViewRepresentable {
             // (a teardown, say), and writing the binding there is a "modifying state during
             // view update" warning waiting to happen.
             DispatchQueue.main.async { isKeyboardShown = shown }
+        }
+    }
+}
+
+// MARK: - The Mac's pinch and turn, as they go out
+
+extension MacPinchSent {
+    /// One step of the Mac's pinch or turn from `source` (PinchRouting's MacPinchSent, which keeps what is open), as
+    /// the wire's event (`InputEvent.magnify`, `.rotate`), or nil when nothing goes: a began needs a place (a frame
+    /// fraction, from `place`: nil when there is nowhere, and then nothing goes) unless `source` has a gesture open,
+    /// whose place it joins; a change or an end goes only while its began is out, at its place. For the picture's
+    /// input view and for a trackpad of Sill's own alike.
+    mutating func event(_ kind: Kind, _ phase: StreamZoom.Stroke.MacStep.Phase, _ value: Double, from source: Source,
+                        at place: () -> (x: Double, y: Double)?) -> InputEvent? {
+        let at: (x: Double, y: Double)
+        switch phase {
+        case .began:
+            guard let p = self.place(source) ?? place() else { return nil }
+            at = p
+            began(kind, source, at: p)
+        case .changed:
+            guard let p = self.at(kind, source) else { return nil }
+            at = p
+        case .ended:
+            guard let p = self.at(kind, source) else { return nil }
+            at = p
+            ended(kind)
+        }
+        let wire: PinchPhase = phase == .began ? .began : phase == .changed ? .changed : .ended
+        switch kind {
+        case .magnify: return .magnify(wire, x: at.x, y: at.y, amount: value)
+        case .rotate: return .rotate(wire, x: at.x, y: at.y, degrees: value)
         }
     }
 }
@@ -1898,7 +2702,7 @@ struct InputOverlay: UIViewRepresentable {
 /// Only direct touches are fingers: a Pencil is the mouse, and a Magic Keyboard trackpad's click is
 /// one indirect touch. Those only end a finished stroke's silence (`otherTouch`), since the
 /// portrait trackpad's recognizers take them too.
-final class StrokeObserver: UIGestureRecognizer, UIGestureRecognizerDelegate {
+final class StrokeObserver: UIGestureRecognizer, UIGestureRecognizerDelegate, WatchesTouchesOnly {
     private var strokes = TrackpadGestures()
     /// From three fingers down until the next stroke's first touch: the surface sends nothing.
     var silent: Bool { strokes.silent }
@@ -1910,6 +2714,9 @@ final class StrokeObserver: UIGestureRecognizer, UIGestureRecognizerDelegate {
     /// The decision, at the first lift of a finger that armed the stroke: the gesture and its
     /// fingers, 3 or 4.
     var onGesture: (TrackpadGestures.Gesture, Int) -> Void = { _, _ in }
+    /// When the first finger of the finger stroke under way, or the last one, landed (a touch's
+    /// clock): what a resting palm is judged by (PenStrokes.Palm).
+    private(set) var strokeBeganAt: TimeInterval = 0
     /// A direct touch of the stroke, by its number, in the view's points: after the gestures' own look
     /// at it (and after `onSilenced`, for the finger that silences the stroke). The picture's zoom
     /// decides who a stroke belongs to from these (InputOverlayView, StreamZoom.Stroke).
@@ -1947,6 +2754,7 @@ final class StrokeObserver: UIGestureRecognizer, UIGestureRecognizerDelegate {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         for touch in ordered(touches) {
             guard touch.type == .direct else { strokes.otherTouch(); continue }
+            if ids.isEmpty { strokeBeganAt = touch.timestamp }
             let id = nextID
             nextID += 1
             ids[ObjectIdentifier(touch)] = id

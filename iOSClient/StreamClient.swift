@@ -133,7 +133,13 @@ final class StreamClient: ObservableObject {
     /// The connect screen's rows (DiscoveryPolicy.rows): every Mac the network browser lists, then
     /// those seen only over peer-to-peer Wi-Fi.
     @Published var macs: [FoundMac] = []
-    @Published var connected = false
+    @Published var connected = false {
+        didSet {
+            guard connected != oldValue else { return }
+            DeviceIdleTimer.shared.update()          // auto-lock (PR #230)
+            PictureInPictureHub.shared.update()      // Picture in Picture's offer (#291)
+        }
+    }
     /// The nearby (peer-to-peer) browser runs: the status line says so, or under the hint the line
     /// in Search Nearby's place.
     @Published var searchingNearby = false
@@ -270,6 +276,10 @@ final class StreamClient: ObservableObject {
                 presence.streaming = streaming
                 renderPointer()
             }
+            if active != oldValue {
+                DeviceIdleTimer.shared.update()          // auto-lock (PR #230)
+                PictureInPictureHub.shared.update()      // Picture in Picture's offer (#291)
+            }
         }
     }
     @Published var thumbnails: [UInt32: UIImage] = [:] // by window ID
@@ -335,7 +345,10 @@ final class StreamClient: ObservableObject {
 
     /// Pixel size of the frames the host is sending, from the HEVC parameter sets. Input positions
     /// are fractions of this, so the overlay needs it to letterbox touches the way the layer does.
-    @Published var videoSize: CGSize = .zero
+    /// Known: the picture has come, for Picture in Picture's offer (#291).
+    @Published var videoSize: CGSize = .zero {
+        didSet { if (videoSize == .zero) != (oldValue == .zero) { PictureInPictureHub.shared.update() } }
+    }
     // The pointer sprite (docs/pointer-visibility-plan.md §7.3; the rules are PointerPresence.swift's).
     // One sprite in the display view shows the Mac's pointer while the Mac, or another device, moved it
     // last (kind 26 says where), and this device's own only for the portrait trackpad (and the Pencil,
@@ -374,6 +387,14 @@ final class StreamClient: ObservableObject {
     /// When this device last sent the Mac input (`sendInput`; systemUptime). Not @Published: the
     /// tour's rule reads it when it decides. Main thread.
     var lastInputAt: Double?
+    /// When the person last sent the Mac input: every input `lastInputAt` counts but the device's own
+    /// move of its pointer to a new frame's middle (`pointerFrameChanged`), which nobody at the device
+    /// made. The device's auto-lock hold reads it (DeviceIdleTimer; DeviceIdlePolicy.Uses.input).
+    /// Main thread.
+    private(set) var lastPersonInputAt: Double?
+    /// The start of this session as the person started it, carried across the automatic reconnect's
+    /// (DeviceIdlePolicy.sessionStart; systemUptime), for the device's auto-lock hold. Main thread.
+    private(set) var personSessionAt: Double?
     /// When the person last used one of the stream screen's controls, by whatever means: a tap, or
     /// VoiceOver's double tap, Switch Control, Voice Control or Full Keyboard Access, none of which
     /// makes a touch (a pick, a launch, a window's command or place in the bar, a settings change;
@@ -381,7 +402,11 @@ final class StreamClient: ObservableObject {
     /// tour's rule reads it when it decides. The device's own requests (the Desktop at a
     /// connection's start) are not the person's and leave it alone. Main thread.
     private(set) var lastActionAt: Double?
-    func noteAction() { lastActionAt = ProcessInfo.processInfo.systemUptime }
+    func noteAction() {
+        lastActionAt = ProcessInfo.processInfo.systemUptime
+        DeviceIdleTimer.shared.used()
+        PictureInPictureHub.shared.used(self)     // with several windows, the one used last offers it (#291)
+    }
     /// The tour is on screen (StreamScreen): nothing this device does reaches the Mac as input
     /// meanwhile. The one input it makes on its own, the pointer's move to the middle of a new frame
     /// size (`pointerFrameChanged`), waits for the pause to end, and goes then only if this device
@@ -389,20 +414,36 @@ final class StreamClient: ObservableObject {
     /// since); the DEBUG tripwire in `sendInput` names anything else. Cleared with the session.
     /// Main thread.
     var inputPaused = false {
-        didSet {
-            guard oldValue, !inputPaused, pointerMoveOwed else { return }
-            pointerMoveOwed = false
-            presence.follow(pointerFeed.current)
-            guard presence.recentresOnNewFrame(now: ProcessInfo.processInfo.systemUptime), let p = presence.own else { return }
-            sendInput(.pointer(.move, x: Double(p.x), y: Double(p.y)))
-        }
+        didSet { if oldValue, !inputPaused { releaseOwedPointerMove() } }
     }
-    /// A pointer move `pointerFrameChanged` held back while input was paused.
+    /// A pointer move `pointerFrameChanged` held back while input was paused, or while Picture in Picture
+    /// showed the picture outside Sill's window (`deviceInputHeld`).
     private var pointerMoveOwed = false
+
+    /// The pointer move `pointerFrameChanged` held back, once nothing holds the device's own input any more
+    /// (the tour gone, Sill's window in front again): only if this device still has the pointer and its own
+    /// still shows (the Mac, or another device, may have taken it since), and only with its window in front,
+    /// never as Picture in Picture stops while Sill is away (#291). Main thread.
+    private func releaseOwedPointerMove() {
+        guard pointerMoveOwed, !deviceInputHeld, sceneInFront else { return }
+        pointerMoveOwed = false
+        presence.follow(pointerFeed.current)
+        guard presence.recentresOnNewFrame(now: ProcessInfo.processInfo.systemUptime), let p = presence.own else { return }
+        sendInput(.pointer(.move, x: Double(p.x), y: Double(p.y)), byPerson: false)
+    }
     /// What the automatic tour decided (TourPolicy.nextSession): this session's, kept here rather
     /// than with the stream screen, which goes with its session, so the automatic reconnect's
     /// session can go on with it. StreamScreen reads and writes it. Main thread.
     var tourSession = TourSession()
+
+    /// A session is connected (markConnected, remoteSessionReady), `reconnected` when the automatic
+    /// reconnect made it: the tour's decision and the device's auto-lock hold both carry the session
+    /// before it then, and start afresh for a session the person started. Main thread.
+    func sessionConnected(reconnected: Bool) {
+        startTourSession(reconnected: reconnected)
+        personSessionAt = DeviceIdlePolicy.sessionStart(previous: personSessionAt, reconnected: reconnected,
+                                                        now: ProcessInfo.processInfo.systemUptime)
+    }
 
     /// A session is connected: the automatic reconnect's goes on with the last one's tour decision
     /// (TourPolicy.nextSession), any other decides afresh. Main thread.
@@ -438,6 +479,8 @@ final class StreamClient: ObservableObject {
     struct CursorShape { let image: UIImage; let hotspot: CGPoint; let size: CGSize }
     var cursorShape: CursorShape? { didSet { onCursorShapeChange?(cursorShape) } }
     var onCursorShapeChange: ((CursorShape?) -> Void)?
+    /// On `queue`: the kind 50 just read, until the kind 14 it comes before.
+    private var pendingCursorKind: CursorKind?
 
     /// What this device measured over the last second: frames, frame age and round trip. The
     /// network queue closes a window every second while connected and publishes it here; nil
@@ -483,6 +526,14 @@ final class StreamClient: ObservableObject {
             self.max = Int(sorted[sorted.count - 1].rounded())
         }
     }
+
+    /// Picture in Picture for this window's session (#291, docs/picture-in-picture-plan.md): AVKit's
+    /// controller on the display view's layer, made only once the picture is offered (the switch on), and
+    /// what it does to the session. Main thread.
+    private(set) lazy var pictureInPicture = PictureInPicture(client: self)
+    /// Its state as the client last heard it (`pictureInPictureChanged`): what counts as watched, heard and
+    /// running reads it. Main thread.
+    private(set) var pictureInPictureState = PictureInPicturePolicy.State.off
 
     /// When the device asks the Mac for a keyframe after its picture was interrupted (issue #101).
     /// Main thread.
@@ -601,8 +652,13 @@ final class StreamClient: ObservableObject {
     private var nearbyLife = BrowserLife()
     /// `startBrowsing` has run: this client looks for Macs (the harness's mock clients never do).
     private var browsing = false
-    /// The app is not in the background (UIApplication's notifications): the automatic reconnect dials
-    /// a listed row, and a failed browser is made again, only then (issue #69). Main thread.
+    /// The app is in the background (UIApplication's notifications). Main thread.
+    private var appInBackground = UIApplication.shared.applicationState == .background
+    /// Sill runs as in the foreground (PictureInPicturePolicy.running): the app is not in the background, or
+    /// this window's picture is in Picture in Picture, which keeps it running (#291). The automatic reconnect
+    /// dials a listed row, and a failed browser is made again, only then (issue #69); and a return from a
+    /// stay in the background that Picture in Picture covered throughout is no return from the background:
+    /// iOS never suspended the app, so no browser is made again (`cameForward`). Main thread.
     private(set) var appInForeground = UIApplication.shared.applicationState != .background
     #if DEBUG
     /// `-SillBrowserFail N`: each of the first N network browsers is reported failed with
@@ -857,6 +913,10 @@ final class StreamClient: ObservableObject {
         var openKey: Data?
     }
     var reconnect: Reconnect?
+    /// The reconnect of a session that ended because Picture in Picture ended with Sill in the background
+    /// (`endSessionInBackground`, #379), held until Sill is back (`cameForward`): it becomes `reconnect`
+    /// then, its loss counted from then. Main thread.
+    var reconnectAtReturn: Reconnect?
     /// The key the last session at home under each Bonjour name saw on an open door (`p=0`), in
     /// memory: DiscoveryPolicy.reconnectKey's `earlier`. A tap clears the reconnect and dials any
     /// key, so a tap whose dial ended before its handshake (one the reconnect's own words invite
@@ -897,20 +957,40 @@ final class StreamClient: ObservableObject {
     /// six, nil from a Mac before 2026-09-27, which is sent none (`sendGesture`). Cleared with the
     /// session.
     @Published var hostGestures: Int?
-    /// Whether this session's Mac takes a two-finger pinch (`WindowList.magnify`, `InputEvent.magnify`);
-    /// nil from a Mac before it, which is sent none. Cleared with the session.
-    @Published var hostMagnify: Int?
+    /// Whether this session's Mac takes a two-finger pinch and turn as its own trackpad gestures
+    /// (`WindowList.pinch`: `InputEvent.magnify` and `.rotate`, PinchRouting); nil from a Mac before it,
+    /// which is sent neither. Cleared with the session.
+    @Published var hostPinch: Int?
     /// Whether this session's Mac repeats a key held down (`WindowList.keyRepeat`, KeyRepeat on the host):
-    /// 1 from a Mac with key repeat, nil from one before it. The stream's input view sends a hardware
-    /// keyboard's characters as keys only to a Mac that says so (KeyTyping); to one before it they go
-    /// through iPadOS's text system, as they always did. Cleared with the session.
+    /// 1 from a Mac with key repeat, 2 from one that also has the ISO keyboards' two extra keys (ISOKeys),
+    /// nil from one before key repeat. The stream's input view sends a hardware keyboard's characters as
+    /// keys only to a Mac that says 1 or more (KeyTyping), and ⌥ with one of those two keys only to one
+    /// that says 2 or more; to one before they go through iPadOS's text system. Cleared with the session.
     var hostKeyRepeat: Int?
+    /// Whether this session's Mac shows that a device records the stream (`WindowList.recordings`, #284): 1 from a
+    /// Mac whose menu and log say it, nil from one before it. Settings' recording footnote says which. Cleared
+    /// with the session.
+    @Published var hostRecordings: Int?
+    /// How many stops this session's Mac's Desktop has and which it shows, or comes back to, from 1 (the
+    /// main display), with their names (`WindowList.desktopDisplays`, `desktopDisplay`,
+    /// `desktopDisplayNames`; DesktopDisplays): the Desktop button's "Desktop 2", its dots, VoiceOver's
+    /// "Display 2 of 3, DELL U2723QE" and its tap's kind 47. Nil from a Mac before them, with one stop and
+    /// while the Mac is locked. Cleared with the session.
+    @Published var hostDesktopDisplays: Int?
+    @Published var hostDesktopDisplay: Int?
+    @Published var hostDesktopDisplayNames: [String]?
+    /// Which of those stops is the Mac's Virtual Desktop, from 1 (`WindowList.desktopVirtual`, phase 2b): the button shows
+    /// `rectangle.dashed` over "Virtual" on it, and VoiceOver "Virtual Desktop, 3 of 3". Nil from a Mac before it, with its
+    /// switch off, or one stop. Cleared with the session.
+    @Published var hostDesktopVirtual: Int?
+    /// This device's own step (kind 47) waits for the Mac's list that shows where it landed, which VoiceOver
+    /// then says ("Display 2 of 3, DELL U2723QE"): the stop shown when the tap went out, and when. Another
+    /// device's step moves this button unannounced.
+    private var desktopStepSentFrom: (stop: Int?, at: Date)?
     /// The clipboard (kind 32, StreamClient+Clipboard, docs/clipboard-plan.md): what this session's
     /// Mac takes and sends (`WindowList.clipboard`, 1 for text), nil from a Mac before it or with Share
     /// clipboard with devices off. Cleared with the session.
     @Published var hostClipboard: Int?
-    /// Whether this session's Mac accepts dropped files (`WindowList.fileDrop`, kinds 34 and 35).
-    @Published var hostFileDrop = false
     /// What this session's Mac takes of the device's microphone (`WindowList.microphone`, 1 for
     /// 48 kHz PCM16 / AAC-ELD).
     @Published var hostMicrophone: Int?
@@ -918,6 +998,40 @@ final class StreamClient: ObservableObject {
     /// What this session's Mac takes of the device's camera (`WindowList.camera`, 1 for JPEG / HEVC).
     @Published var hostCamera: Int?
     var cameraSender: AnyObject?
+    /// Files and photos (StreamClient+Files, docs/files-plan.md): what this session's Mac does with files
+    /// (`WindowList.files`: 0 its switch off, 1 it takes them from a paired device, 2 it also gives them),
+    /// nil from a Mac before it, from the CLI's plain door and while the Mac is locked. Cleared with the
+    /// session.
+    @Published var hostFiles: Int?
+    /// This device's transfer to the Mac as the chip and the Files rows show it (DeviceFiles), kept for
+    /// `DeviceFilesCopy.resultLifetime` after it ends.
+    @Published var fileOut: OutgoingFiles?
+    /// A transfer from the Mac to this device (or this device's Get Files waiting for the Mac's panel), as the chip
+    /// and the rows show it, kept for `DeviceFilesCopy.incomingResultLifetime` after it ends.
+    @Published var fileIn: IncomingFiles?
+    /// What Save to Photos did with the last transfer from the Mac, on the chip until it goes.
+    @Published var photosResult: DeviceFilesCopy.PhotosResult?
+    var fileInExpiry: DispatchWorkItem?
+    /// A file shared into Sill from another app, waiting for the person's Send (StreamClient+Files).
+    @Published var filesShared: FilesShared?
+    var fileOutExpiry: DispatchWorkItem?
+    var filesSharedExpiry: DispatchWorkItem?
+    /// While a transfer runs: the background task that lets it go on for a while after Sill leaves the screen.
+    var filesBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+    /// Bumped by the chip's Cancel while the Photos picker's items still load (`showFilesLocally`): the send
+    /// they would lead to is dropped.
+    var filesLocalToken = 0
+    /// When this session's transfer last moved (systemUptime): the device's auto-lock stays off meanwhile
+    /// (DeviceIdlePolicy.Uses.transfer).
+    var lastFileProgressAt: Double?
+    /// The device's sender, on this client's link (DeviceFiles): made in init on the main thread.
+    private(set) lazy var deviceFiles: DeviceFiles = {
+        let files = DeviceFiles(link: link)
+        files.onSnapshot = { [weak self] s in DispatchQueue.main.async { self?.fileSnapshot(s) } }
+        files.onDropped = { [weak self] in DispatchQueue.main.async { self?.filesDropped() } }
+        files.onIncoming = { [weak self] s in DispatchQueue.main.async { self?.incomingSnapshot(s) } }
+        return files
+    }()
     /// Why this session's Mac shows nothing of itself (`WindowList.locked`, `offConsole`;
     /// docs/locked-mac-plan.md): its screen is locked, or it is switched to another user. Its lists have no
     /// windows then, it streams a black placeholder, and the Apps drawer and the Settings panel's header
@@ -929,11 +1043,18 @@ final class StreamClient: ObservableObject {
         didSet { if (oldValue == nil) != (lockWhy == nil) { displayView.setKeepsDeviceAwake(lockWhy == nil) } }
     }
     var macLocked: Bool { lockWhy != nil }
+    /// The Mac is off console and shows this session anyway, its user's switch on (`WindowList.offConsoleView`,
+    /// LockedMac.view; docs/off-console-plan.md): the picture is live and not the Mac's screen, nothing typed
+    /// here reaches it, and the stream, the drawer and the Settings panel say so (`LockedMac.viewLine`). With
+    /// `lockWhy` `.otherUser`. Cleared with the session.
+    @Published var lockView = false
     /// What covers the stream (`LockedMac.Shade`): the Mac locked, then "Unlocking…" until the first
     /// keyframe after the unlock (`unlockingTimeout` at most). The picture under it was cleared at the
     /// lock (`HEVCDisplayView.blank`), so the last frame from before the lock never shows. Cleared with
-    /// the session.
-    @Published var lockShade: LockedMac.Shade?
+    /// the session. While one shows the picture is not offered to Picture in Picture (#291).
+    @Published var lockShade: LockedMac.Shade? {
+        didSet { if (lockShade == nil) != (oldValue == nil) { PictureInPictureHub.shared.update() } }
+    }
     /// "Unlocking…"'s timeout.
     private var lockShadeExpiry: DispatchWorkItem?
     /// The chip "Paste on ‹Mac›" is offered (ClipboardPolicy.offersChip) until it is used, dismissed or
@@ -941,8 +1062,27 @@ final class StreamClient: ObservableObject {
     @Published var clipboardChip = false
     /// "Sent to ‹Mac›’s clipboard…" or "Too long to send…", for a moment after a Paste.
     @Published var clipboardNote: ClipboardNote?
-    /// This connection sent its subscription and no stop since (ClipboardPolicy.deviceSubscription).
+    /// The stream's recording on this device (#284, docs/recording-plan.md; StreamClient+Recording): its phase and
+    /// the light's numbers, and the note after it (its own, never the clipboard's). Main thread.
+    @Published var recording = RecordingStatus()
+    @Published var recordingNote: RecordingNote?
+    /// The recording's recorder, from "1" until its stop; its endings' observers; what its count and its
+    /// "Starting…" scheduled (cancelled by a newer generation). Main thread.
+    var recorder: StreamRecorder?
+    var recordingObservers: [NSObjectProtocol] = []
+    var recordingGeneration = 0
+    var recordingStart = RecordingStart()
+    var recordingNoteExpiry: DispatchWorkItem?
+    /// When the last recording ended (systemUptime): the device's auto-lock counts from it (DeviceIdlePolicy).
+    var recordingEndedAt: TimeInterval?
+    /// When anybody on this connection last asked the Mac for a keyframe (kind 44: the picture's recovery,
+    /// Disconnect's fresh picture, the recording), systemUptime: the recording keeps the Mac's second from it
+    /// (RecordingPolicy.keyframeAsk). Main thread.
+    var lastKeyframeAskAt: TimeInterval?
+    /// This connection sent its subscription and no stop since (ClipboardPolicy.deviceSubscription), and
+    /// what the last one said of images (Include Images, `{"accepts":2}` or `{}`).
     var clipboardSubscribed = false
+    var clipboardSubscribedImages = false
     /// When Sill last became active: a session that starts soon after gets the chip's look too.
     var clipboardActivatedAt: TimeInterval?
     /// What this device sent last, and its clipboard's change count right after: the Mac's echo of it
@@ -962,6 +1102,8 @@ final class StreamClient: ObservableObject {
     /// its timeout (`receiptWait`).
     var clipboardReceipt: ClipboardReceipt?
     var clipboardReceiptExpiry: DispatchWorkItem?
+    /// Whether the Mac takes an Apple Pencil as a pen (`WindowList.pencil`); nil from a Mac before it.
+    @Published var hostPencil: Int?
     /// A receipt's ⌘V (paste right away: ClipboardPolicy.pastesOnReceipt) during its `pasteDelay`;
     /// the session's end cancels it.
     var clipboardPasteWork: DispatchWorkItem?
@@ -988,11 +1130,21 @@ final class StreamClient: ObservableObject {
     private let link = SessionLink()
     let queue = DispatchQueue(label: "sill.net", qos: .userInteractive)
     private var lastParameterSets: ParameterSets?
+    /// The last parameter sets as they came (kind 0's payload): the recording compares them. On `queue`.
+    private var lastParameterSetsData: Data?
+    /// Frames since the session's last keyframe, new parameter sets counting as one: a recording starts from
+    /// that keyframe only when it is still the picture (RecordingPolicy.start). On `queue`.
+    private var framesSinceKeyframe = 0
+    /// The session's latest sound format (kind 43 type 1): a recorder's first. On `queue`.
+    var lastAudioFormat: AudioFormat?
+    /// The recorder that taps the stream from "1" until its stop (StreamClient+Recording), every frame before
+    /// the display sees it. Set and cleared on `queue`.
+    var recordingTap: StreamRecorder?
     /// The session's last keyframe with the parameter sets it came with (the Mac sends them before
     /// every keyframe): a saved Mac's tile picture, decoded when the session ends (KeyframePicture),
     /// since no snapshot of the screen can take the display layer's video on a device. One frame,
     /// replaced at each keyframe, dropped with the session (`tearDown`). On `queue`.
-    private var lastKeyframe: (frame: Data, parameterSets: ParameterSets)?
+    private var lastKeyframe: (frame: Data, parameterSets: ParameterSets, stamp: Double, arrival: Double)?
     /// Disconnect waits for a keyframe (`freshPictureWait`'s token): the next to come is told to the
     /// main thread. On `queue`.
     private var keyframeWanted: Int?
@@ -1040,7 +1192,7 @@ final class StreamClient: ObservableObject {
 
     // Pointer-move coalescing, all touched on `queue` only.
     private static let moveInterval = 0.008   // 125 Hz ceiling; a Pencil can report at 120+ Hz
-    private var pendingMove: InputEvent?
+    private var pendingMove: (kind: StreamMessageKind, payload: Data)?   // a pointer move, or a Pencil's hover
     private var lastMoveAt = 0.0              // CACurrentMediaTime
     private var moveFlushScheduled = false
 
@@ -1091,10 +1243,13 @@ final class StreamClient: ObservableObject {
             self?.cameForward()
         }
         NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.appInForeground = false
+            self?.appInBackground = true
+            self?.runningChanged()
         }
         // The clipboard's chip looks when Sill becomes active (StreamClient+Clipboard).
         observeClipboardActivation()
+        // Files and photos (StreamClient+Files): the sender exists before any connection reads a kind 49.
+        _ = deviceFiles
         sound.setMuted(soundMuted)
         sound.onRouteMuted = { [weak self] in self?.headphonesOut() }
         // The picture's window going away and coming back (KeyframeRecovery).
@@ -1120,6 +1275,9 @@ final class StreamClient: ObservableObject {
                 let view = self.displayView
                 self.queue.async { view.checkLayer("as its window became active") }
                 self.considerKeyframeAsk()
+                // The person is at Sill again: the device's own pointer move and viewport held while Picture in
+                // Picture showed the picture elsewhere go now (#291), once the scene reads its new state.
+                DispatchQueue.main.async { self.pictureBackInSill() }
             }
         }
         for name in [UIApplication.willResignActiveNotification, UIScene.willDeactivateNotification] {
@@ -1131,12 +1289,138 @@ final class StreamClient: ObservableObject {
         }
     }
 
-    /// Whether the picture can be shown now: its window's scene is in the foreground and active, or,
-    /// while it is in no window, Sill is active. Main thread.
+    /// Whether the picture can be shown now: its window's scene is in the foreground and active (or,
+    /// while it is in no window, Sill is active), or Picture in Picture shows it playing
+    /// (PictureInPicturePolicy.pictureWatched, #291). Main thread.
     private var pictureActive: Bool {
+        PictureInPicturePolicy.pictureWatched(sceneForegroundActive: sceneInFront, pip: pictureInPictureState)
+    }
+
+    /// This window's scene is in the foreground and active, or, while the picture is in no window, Sill is
+    /// active. Main thread.
+    private var sceneInFront: Bool {
         if let scene = displayView.window?.windowScene { return scene.activationState == .foregroundActive }
         return UIApplication.shared.applicationState == .active
     }
+
+    // MARK: - Picture in Picture (#291)
+
+    /// This device's switch for Picture in Picture (the Settings panel's This iPad group;
+    /// docs/picture-in-picture-plan.md): `PictureInPicturePolicy.defaultOn` (off) unless set. The device's
+    /// own preference, never sent to the Mac; PictureInPictureHub reads it at each look.
+    static let pictureInPictureKey = "Sill.pictureInPicture"
+    static var pictureInPictureOn: Bool {
+        // `bool(forKey:)`, not `as? Bool`: a launch argument's "1" is a string, which it reads as @AppStorage
+        // does, so the switch and the rule always agree.
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: pictureInPictureKey) == nil ? PictureInPicturePolicy.defaultOn
+            : defaults.bool(forKey: pictureInPictureKey)
+    }
+
+    /// This session, as Picture in Picture's offer reads it (PictureInPicturePolicy.qualifies). Main thread.
+    var pictureInPictureSession: PictureInPicturePolicy.Session {
+        PictureInPicturePolicy.Session(switchOn: Self.pictureInPictureOn, supported: PictureInPicture.supported,
+                                       connected: connected, streaming: active != .none,
+                                       pictureCame: videoSize != .zero, covered: lockShade != nil)
+    }
+
+    /// Picture in Picture's state changed (PictureInPicture): the picture frozen or not, the sound heard or
+    /// not, what runs as in the foreground, the keyframe asks for a picture watched again or no longer, and
+    /// the device's own pointer move held or let go (PictureInPicturePolicy). Main thread.
+    func pictureInPictureChanged(from old: PictureInPicturePolicy.State, to new: PictureInPicturePolicy.State) {
+        pictureInPictureState = new
+        let frozen = PictureInPicturePolicy.frozen(new)
+        let view = displayView
+        queue.async { view.setFrozen(frozen) }
+        sound.setPictureInPicture(new)
+        runningChanged()
+        let front = sceneInFront
+        let watchedBefore = PictureInPicturePolicy.pictureWatched(sceneForegroundActive: front, pip: old)
+        let watchedNow = PictureInPicturePolicy.pictureWatched(sceneForegroundActive: front, pip: new)
+        if watchedNow, !watchedBefore {
+            // Shown again, in the Picture in Picture window: a layer iOS interrupted as Sill left is flushed and
+            // asked for (KeyframeRecovery), as when its window becomes active.
+            queue.async { view.checkLayer("as Picture in Picture shows it") }
+            considerKeyframeAsk()
+        } else if watchedBefore, !watchedNow {
+            // Seen nowhere now (paused, or stopped with Sill away): as when its window leaves the foreground.
+            keyframeRecovery.leftForeground()
+            keyframeAskWork?.cancel(); keyframeAskWork = nil
+        }
+        pictureBackInSill()
+        endSessionIfAway(from: old, to: new)
+    }
+
+    /// Picture in Picture ended with Sill in the background (PictureInPicturePolicy.endsSession, #379): the
+    /// session ends `endSettle` later (`endSessionInBackground`) if the rule still says so then and its
+    /// connection is still this one, so a return that lands just after the stop (the window's return
+    /// button) keeps it. Main thread.
+    private func endSessionIfAway(from old: PictureInPicturePolicy.State, to new: PictureInPicturePolicy.State) {
+        guard PictureInPicturePolicy.endsSession(from: old, to: new, appForeground: !appInBackground),
+              connected, let c = connection else { return }
+        #if DEBUG
+        // Both looks on the console, so a device shows which order iOS used (the return button's stop before
+        // or after Sill comes forward) and whether the second look kept a session.
+        print("pip: Picture in Picture ended with Sill in the background: looked at again in \(PictureInPicturePolicy.endSettle) s")
+        #endif
+        DispatchQueue.main.asyncAfter(deadline: .now() + PictureInPicturePolicy.endSettle) { [weak self] in
+            guard let self else { return }
+            guard self.connected, self.connection === c,
+                  PictureInPicturePolicy.endsSession(from: old, to: self.pictureInPictureState, appForeground: !self.appInBackground)
+            else {
+                #if DEBUG
+                let why = !self.connected || self.connection !== c ? "the session ended another way, or moved to another connection"
+                    : !self.appInBackground ? "Sill is in front again: the session goes on"
+                    : "Picture in Picture is on again: the session goes on"
+                print("pip: Picture in Picture's end, looked at again: \(why)")
+                #endif
+                return
+            }
+            self.endSessionInBackground()
+        }
+    }
+
+    /// What waited while the picture showed only in Picture in Picture goes, once it no longer does and
+    /// Sill's window is in front: the device's own pointer move (`releaseOwedPointerMove`) and the last
+    /// viewport the stream screen asked for (`viewportHeld`). Main thread.
+    private func pictureBackInSill() {
+        guard !shownOnlyInPictureInPicture, sceneInFront else { return }
+        releaseOwedPointerMove()
+        if let v = viewportHeld {
+            viewportHeld = nil
+            sendViewport(v)
+        }
+    }
+
+    /// The picture shows only in Picture in Picture: it is there and its window is not in front
+    /// (PictureInPicturePolicy.onlyInPictureInPicture). Nothing of the device's own goes to the Mac then,
+    /// no viewport, and the Mac's copies are not written to this device's clipboard. Main thread.
+    var shownOnlyInPictureInPicture: Bool {
+        PictureInPicturePolicy.onlyInPictureInPicture(sceneForegroundActive: sceneInFront, pip: pictureInPictureState)
+    }
+
+    /// A viewport the stream screen asked for while the picture showed only in Picture in Picture
+    /// (`sendViewport`): a layout iOS makes for its snapshots must not resize the Mac's window or restart its
+    /// stream. Sent once Sill's window is in front again (`pictureBackInSill`); forgotten with the session.
+    /// Main thread.
+    var viewportHeld: Viewport?
+
+    /// `appInForeground` from the app's background state and Picture in Picture (PictureInPicturePolicy.running).
+    /// Main thread.
+    private func runningChanged() {
+        let running = PictureInPicturePolicy.running(appForeground: !appInBackground, pip: pictureInPictureState)
+        guard running != appInForeground else { return }
+        appInForeground = running
+        #if DEBUG
+        if appInBackground, Self.pictureInPictureOn {
+            print("pip: Sill " + (running ? "runs as in the foreground: Picture in Picture keeps it running" : "is in the background"))
+        }
+        #endif
+    }
+
+    /// The device's own input waits: the tour shows, or the picture shows only in Picture in Picture
+    /// (`shownOnlyInPictureInPicture`). Main thread.
+    private var deviceInputHeld: Bool { inputPaused || shownOnlyInPictureInPicture }
 
     /// Asks the Mac for one keyframe (kind 44) when KeyframeRecovery says one is owed and due, and looks
     /// again when an ask the spacing holds back is due, or when the keyframe of an ask that is out is
@@ -1160,7 +1444,7 @@ final class StreamClient: ObservableObject {
         case .nothing:
             break
         case .askNow:
-            send(.keyframeRequest, payload: Data())
+            sendKeyframeRequest()
             lookAtKeyframeRecovery(at: now + wait, from: now)
             #if DEBUG
             print("keyframe: \(why); asked the Mac for a keyframe (spacing \(Int(keyframeRecovery.spacingNow)) s)")
@@ -1180,6 +1464,44 @@ final class StreamClient: ObservableObject {
         let work = DispatchWorkItem { [weak self] in self?.considerKeyframeAsk() }
         keyframeAskWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + max(0, at - now), execute: work)
+    }
+
+    /// Kind 44, noted as this connection's last ask (`lastKeyframeAskAt`) for the recording's spacing: the Mac
+    /// takes one a second and drops the rest. Main thread.
+    func sendKeyframeRequest() {
+        send(.keyframeRequest, payload: Data())
+        lastKeyframeAskAt = ProcessInfo.processInfo.systemUptime
+    }
+
+    /// While the picture recovery's ask is out and its interruption open: when its keyframe stops being due (its
+    /// ask plus `answerWait`), so a recording's ask waits for it (RecordingPolicy.keyframeAsk); nil otherwise.
+    /// Main thread.
+    var recoveryAskDueUntil: TimeInterval? {
+        guard keyframeRecovery.open, keyframeRecovery.asked, let last = keyframeRecovery.lastAsk else { return nil }
+        return last + KeyframeRecovery.answerWait(worstRttMs: lastRttMaxMs)
+    }
+
+    /// The recovery's last ask (systemUptime), which an awaited recording ask counts from. Main thread.
+    var recoveryLastAsk: TimeInterval? { keyframeRecovery.lastAsk }
+
+    /// How long an ask waits for its keyframe on this link (KeyframeRecovery.answerWait). Main thread.
+    var keyframeAnswerWait: TimeInterval { KeyframeRecovery.answerWait(worstRttMs: lastRttMaxMs) }
+
+    /// "1": `rec` taps the stream from here on, the session's newest parameter sets, last keyframe and sound
+    /// format first. On `queue`.
+    func installRecordingTap(_ rec: StreamRecorder) {
+        rec.begin(sets: lastParameterSetsData, lastKeyframe: keptKeyframe(), audioFormat: lastAudioFormat)
+        recordingTap = rec
+    }
+
+    /// The light, now: where the movie starts (StreamRecorder.light). On `queue`.
+    func recordingLight(_ rec: StreamRecorder) -> RecordingPolicy.StartPoint {
+        rec.light(arrival: CACurrentMediaTime(), lastKeyframe: keptKeyframe(), framesSinceKeyframe: framesSinceKeyframe)
+    }
+
+    /// The session's last keyframe as the recorder takes it. On `queue`.
+    private func keptKeyframe() -> StreamRecorder.Frame? {
+        lastKeyframe.map { StreamRecorder.Frame(id: -1, data: $0.frame, stamp: $0.stamp, arrival: $0.arrival, isKeyframe: true) }
     }
 
     /// Starts the network browser, once; from then on it is only made again (`rebuildBrowser`). The
@@ -1268,10 +1590,26 @@ final class StreamClient: ObservableObject {
     /// (DiscoveryPolicy.rebuildBrowser: iOS may have made their connection to mDNSResponder defunct while the
     /// app was suspended, and said nothing yet), and the automatic reconnect's count of dials starts again:
     /// the person is back, so a listed row is dialled at once. Only after the app was seen going to the
-    /// background. Main thread.
+    /// background with nothing keeping it running: a stay that Picture in Picture covered throughout is none
+    /// (`appInForeground` stayed true, #291). Main thread.
     private func cameForward() {
         let wasInBackground = !appInForeground
-        appInForeground = true
+        appInBackground = false
+        runningChanged()
+        // A session that ended with Picture in Picture in the background (#379): its reconnect starts now, as
+        // for a loss seen now, as a session the Mac dropped while iOS had Sill suspended is seen on the return.
+        if var r = reconnectAtReturn {
+            reconnectAtReturn = nil
+            if !connected, reconnect == nil {
+                r.lostAt = ProcessInfo.processInfo.systemUptime
+                r.pathAtLoss = pathSignature
+                reconnect = r
+                scheduleReconnectRetry()
+                #if DEBUG
+                print("pip: back in Sill: the reconnect of the session Picture in Picture's end closed starts")
+                #endif
+            }
+        }
         guard browsing, wasInBackground else { return }
         rebuildIfDue(.network, cameForward: true)
         if nearbyBrowser != nil { rebuildIfDue(.nearby, cameForward: true) }
@@ -1971,7 +2309,7 @@ final class StreamClient: ObservableObject {
     /// search stops, and a session over AWDL or on Wi-Fi with the cable listed may move at once. Main
     /// thread.
     func markConnected(endpoint: NWEndpoint?, name: String) {
-        startTourSession(reconnected: reconnect != nil)
+        sessionConnected(reconnected: reconnect != nil)
         reconnect = nil
         // Connected: no ask is left waiting (a pairing through a link's addresses leaves one), so the
         // home card never comes back for it with the connect screen.
@@ -2044,8 +2382,10 @@ final class StreamClient: ObservableObject {
         #endif
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         // The codecs of the Mac's sound it plays: a Mac sends kind 43 only to a device that lists one.
+        // `files`: it takes files from the Mac (docs/files-plan.md §5.1): a Mac offers it the files its person sends
+        // (asked about here first, unless Ask Before Receiving Files is off) and answers its Get Files.
         return Wire.encode(Hello(appVersion: version, build: build, protocol: SillProtocol.current, device: ClientStatsReporter.deviceName,
-                                 audio: AudioCodec.devicePlays))
+                                 audio: AudioCodec.devicePlays, offConsoleView: LockedMac.viewGeneration, files: FilePolicy.deviceTakes))
     }()
 
     /// The hello, the first thing on every session connection, written straight to `c` before
@@ -2080,6 +2420,8 @@ final class StreamClient: ObservableObject {
         moveCheck = nil
         guard connected, connectedDirectly, sessionListed, moving == nil, connection != nil,
               let mac = macs.first(where: { $0.name == hostName && $0.route == .network }) else { return }
+        // A transfer of files belongs to this connection: the move waits for its end (`filesMovesResume`).
+        guard !DeviceFilesCopy.movesWait(out: fileOut, incoming: fileIn) else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let decision = DiscoveryPolicy.moveToNetwork(listedSince: sightings.since[mac.name], lastAttempt: lastMoveAttempt,
                                                      refusedListing: refusedListing, now: now)
@@ -2150,6 +2492,8 @@ final class StreamClient: ObservableObject {
         homeMoveRows = homeMoveRows.keeping(listed: Set(macs.filter { $0.route == .network }.map(\.id)))
         guard connected, let s = session, s.route.isRemote, s.why != .connectRemotely, sessionListed, moving == nil, !sessionDead,
               connection != nil, homeInfo.latest != nil, let id = s.macID, let saved = savedMac(id) else { return }
+        // A transfer of files belongs to this connection: the move home waits for its end.
+        guard !DeviceFilesCopy.movesWait(out: fileOut, incoming: fileIn) else { return }
         // Every network row whose tag names the session's saved Mac, by row: one not refused, at a door
         // that speaks TLS, dialed pinned to the saved Mac's key, never plain, never an ask (a plain door
         // is passed over; a Mac that removed this device or has a new key keeps the session remote).
@@ -2424,7 +2768,7 @@ final class StreamClient: ObservableObject {
             // The session reader's caps (docs/remote-access-plan.md §3.7): nothing a Sill host sends
             // is bigger, and waiting for what such a header announces would hold whatever follows
             // until the move's 5 s run out.
-            let cap = header.kind == .frame ? StreamMessage.maxFramePayload : StreamMessage.maxOtherHostPayload
+            let cap = StreamMessage.maxHostPayload(for: header.kind)
             guard header.payloadLength <= cap else {
                 print("move to the network: closing, the host announced a \(header.payloadLength)-byte message (kind \(header.kind.rawValue))")
                 c.cancel()
@@ -2829,6 +3173,8 @@ final class StreamClient: ObservableObject {
             }
         case .moveTo(.wired, let interface):
             guard let mac = macs.first(where: { $0.name == hostName && $0.route == .network }), let wired = wiredDial(for: mac) else { return }
+            // A move up while a transfer of files runs waits for its end; a path gone never waits.
+            guard !DeviceFilesCopy.movesWait(out: fileOut, incoming: fileIn) else { return }
             #if DEBUG
             lastKept = nil
             print(input.upFailures > 0 ? "path: the cable is still listed: moving the session to \(interface) again (\(input.upFailures) did not complete)"
@@ -2845,6 +3191,14 @@ final class StreamClient: ObservableObject {
         case .moveTo(.direct, _):
             break   // never planned: nothing moves a session to Direct
         }
+    }
+
+    /// A transfer of files ended: the moves it held (`OutgoingFiles.holdsMoves`) look again. Main thread.
+    func filesMovesResume() {
+        guard connected else { return }
+        moveToNetworkIfListed()
+        followBestPath()
+        moveHomeIfListed()
     }
 
     /// The session as DiscoveryPolicy.pathPlan reads it. Main thread.
@@ -3409,7 +3763,7 @@ final class StreamClient: ObservableObject {
         freshPictureAskedAt = ProcessInfo.processInfo.systemUptime
         queue.async { self.keyframeWanted = token }
         if asked {
-            send(.keyframeRequest, payload: Data())
+            sendKeyframeRequest()
             // The picture's recovery asks nothing more: the session ends within the wait, and its own
             // ask, due meanwhile while an interruption's keyframe is overdue, would come within the
             // Mac's second of this one and be refused (KeyframeRecovery keeps asks 2 s apart for that).
@@ -3543,6 +3897,11 @@ final class StreamClient: ObservableObject {
     /// never delivered its window list: the connect screen never left, and its Remote rows must not
     /// vanish for another 3 s. Main thread.
     func tearDown(status: String, restartSearch: Bool = true) {
+        // Picture in Picture shows nothing of a session that has ended: it stops (PictureInPicturePolicy.stops;
+        // the reconnect runs when Sill comes back, as after any stay in the background).
+        pictureInPicture.end(.sessionEnded, why: "the session ended (\(status))")
+        // A recording ends with its session (RecordingPolicy.Ending.sessionEnded), its movie finished.
+        stopRecording(.sessionEnded)
         abandonMove()
         resetPath()
         lastMoveAttempt = nil
@@ -3571,7 +3930,8 @@ final class StreamClient: ObservableObject {
         // session's stream outlives it.
         queue.async {
             self.lastParameterSets = nil; self.lastKeyframe = nil; self.keyframeWanted = nil
-            self.pendingMove = nil; self.stopMeasuring()
+            self.lastParameterSetsData = nil; self.framesSinceKeyframe = 0; self.lastAudioFormat = nil; self.recordingTap = nil
+            self.pendingMove = nil; self.pendingCursorKind = nil; self.stopMeasuring()
         }
         firstListDeadline?.cancel()
         firstListDeadline = nil
@@ -3581,13 +3941,19 @@ final class StreamClient: ObservableObject {
         hostVersion = nil
         hostProtocol = nil
         hostGestures = nil
-        hostMagnify = nil
-        hostFileDrop = false
         stopMicrophoneCapture(sendStop: false)
         hostMicrophone = nil
         stopCameraCapture(sendStop: false)
         hostCamera = nil
+        hostPinch = nil
+        hostPencil = nil
         hostKeyRepeat = nil
+        hostRecordings = nil
+        hostDesktopDisplays = nil
+        hostDesktopDisplay = nil
+        hostDesktopDisplayNames = nil
+        hostDesktopVirtual = nil
+        desktopStepSentFrom = nil
         remoteRoute = nil
         macInfo = nil
         macInfoSaved = false
@@ -3606,6 +3972,7 @@ final class StreamClient: ObservableObject {
         // session's viewport may reach the next connection, which may already be dialling.
         forgetViewport()
         cursorShape = nil
+        presence.cursorIsAppOwn = false
         connected = false
         connectedDirectly = false
         route = nil
@@ -3624,6 +3991,7 @@ final class StreamClient: ObservableObject {
         macName = ""
         windows = []
         lockWhy = nil
+        lockView = false
         lockShade = nil
         lockShadeExpiry?.cancel()
         lockShadeExpiry = nil
@@ -3634,10 +4002,15 @@ final class StreamClient: ObservableObject {
         apps = []
         videoSize = .zero
         displayView.clear()
+        // Never frozen for the next session (its end stopped Picture in Picture, paused or not): on the
+        // render queue, after a pause's freeze still queued there (#291).
+        let view = displayView
+        queue.async { view.setFrozen(false) }
         // Nor an interruption of its picture: the next session's starts afresh.
         keyframeRecovery = KeyframeRecovery()
         keyframeAskWork?.cancel()
         keyframeAskWork = nil
+        lastKeyframeAskAt = nil
         // Nothing of a Mac's settings outlives its connection: the next one sends them afresh.
         settings.reset()
         soundAcrossMove = nil
@@ -3653,6 +4026,8 @@ final class StreamClient: ObservableObject {
         sound.sessionEnded()
         // Nor the clipboard's subscription, its chip or its note.
         resetClipboard()
+        // Nor a transfer of files: it ends `lost`, and the Mac deletes what it had of it.
+        filesSessionEnded()
     }
 
     /// The cover over the stream (a locked Mac, `LockedMac.Shade`): set, and "Unlocking…" given
@@ -3685,6 +4060,47 @@ final class StreamClient: ObservableObject {
     func select(_ source: StreamSource) {
         noteAction()
         request(source)
+    }
+
+    /// The Desktop button: while the Desktop streams on a Mac with two stops or more, the Mac's next stop
+    /// (kind 47, DesktopDisplays); else the Desktop picked, as before, which shows the stop the Mac keeps.
+    /// Only the button: this device's own Desktop requests and a gesture's go through `select`, so nothing
+    /// steps by itself. VoiceOver says where a step lands once the Mac's list shows it.
+    func tapDesktop() {
+        guard DesktopDisplays.tapSendsNext(desktopStreams: active == .desktop, displays: hostDesktopDisplays,
+                                           current: hostDesktopDisplay) else {
+            select(.desktop)
+            return
+        }
+        noteAction()
+        choicesSent += 1
+        desktopStepSentFrom = (hostDesktopDisplay, Date())
+        sendAfterInput(.nextDisplay, Data())
+    }
+
+    /// The Desktop button as the Mac's stops have it now (DesktopDisplays.button): its label, its dots while
+    /// the Desktop streams, VoiceOver's words and what a tap does.
+    var desktopButton: DesktopDisplays.Button {
+        DesktopDisplays.button(displays: hostDesktopDisplays, current: hostDesktopDisplay, names: hostDesktopDisplayNames,
+                               desktopStreams: active == .desktop, virtual: hostDesktopVirtual)
+    }
+
+    /// A window list's stops: the button follows them; after this device's own step, the first list that
+    /// shows another stop (within 5 s) is said once by VoiceOver.
+    private func desktopStopsChanged(_ list: WindowList) {
+        if hostDesktopDisplays != list.desktopDisplays { hostDesktopDisplays = list.desktopDisplays }
+        if hostDesktopDisplay != list.desktopDisplay { hostDesktopDisplay = list.desktopDisplay }
+        if hostDesktopDisplayNames != list.desktopDisplayNames { hostDesktopDisplayNames = list.desktopDisplayNames }
+        if hostDesktopVirtual != list.desktopVirtual { hostDesktopVirtual = list.desktopVirtual }
+        guard let sent = desktopStepSentFrom else { return }
+        guard Date().timeIntervalSince(sent.at) < 5 else { desktopStepSentFrom = nil; return }
+        guard let count = list.desktopDisplays, let shown = list.desktopDisplay, shown != sent.stop else { return }
+        desktopStepSentFrom = nil
+        // The stop's own words, as VoiceOver reads the button: "Virtual Desktop, 3 of 3" on the Virtual Desktop's.
+        let face = DesktopDisplays.button(displays: count, current: shown, names: list.desktopDisplayNames, desktopStreams: true,
+                                          virtual: list.desktopVirtual)
+        UIAccessibility.post(notification: .announcement,
+                             argument: face.accessibilityValue ?? DesktopDisplays.value(shown, of: count, names: list.desktopDisplayNames))
     }
 
     /// Asks the host to stream this source: the person's pick (`select`), or this device's own
@@ -3832,10 +4248,25 @@ final class StreamClient: ObservableObject {
         link.send(message.serialized())
     }
 
-    func sendInput(_ event: InputEvent) {
+    func sendInput(_ event: InputEvent) { sendInput(event, byPerson: true) }
+
+    /// `byPerson` false: the device's own input (its pointer's move to a new frame's middle), which
+    /// the device's auto-lock hold does not count as the person's use.
+    private func sendInput(_ event: InputEvent, byPerson: Bool) {
+        // A two-finger pinch or turn for the Mac goes only to a Mac whose window list says it takes it
+        // (`pinch`, PinchRouting): an older Mac could not decode it. The surfaces ask first; this is the last word.
+        switch event {
+        case .magnify, .rotate: guard PinchRouting.macTakes(hostPinch) else { return }
+        default: break
+        }
         // Every input passes here, a hover and a flick's coast included: the tour's rule counts it
         // as something happening (StreamScreen.considerTour).
         lastInputAt = ProcessInfo.processInfo.systemUptime
+        if byPerson {
+            lastPersonInputAt = lastInputAt
+            DeviceIdleTimer.shared.used()      // the person is at the device: auto-lock held off again (PR #230)
+            PictureInPictureHub.shared.used(self)   // with several windows, the one used last offers it (#291)
+        }
         // A click or a key from any view: what the input view remembers of what was typed goes (#138).
         if TextInputRules.movesCaret(event) { onCaretMayMove?() }
         #if DEBUG
@@ -3854,21 +4285,27 @@ final class StreamClient: ObservableObject {
                 self.send(.input, Wire.encode(event))
                 return
             }
-            let now = CACurrentMediaTime()
-            let due = self.lastMoveAt + Self.moveInterval
-            if now >= due {
-                self.pendingMove = nil
-                self.lastMoveAt = now
-                self.send(.input, Wire.encode(event))
-            } else {
-                self.pendingMove = event   // replaces any older pending move
-                if !self.moveFlushScheduled {
-                    self.moveFlushScheduled = true
-                    self.queue.asyncAfter(deadline: .now() + (due - now)) { [weak self] in
-                        guard let self else { return }
-                        self.moveFlushScheduled = false
-                        self.flushPendingMove()
-                    }
+            self.sendLatest(.input, Wire.encode(event))
+        }
+    }
+
+    /// On `queue`: a message of which only the newest matters (a pointer move, a Pencil's hover), at
+    /// most one per `moveInterval`; one that comes sooner waits, replacing any that waited.
+    private func sendLatest(_ kind: StreamMessageKind, _ payload: Data) {
+        let now = CACurrentMediaTime()
+        let due = lastMoveAt + Self.moveInterval
+        if now >= due {
+            pendingMove = nil
+            lastMoveAt = now
+            send(kind, payload)
+        } else {
+            pendingMove = (kind, payload)   // replaces any older pending move
+            if !moveFlushScheduled {
+                moveFlushScheduled = true
+                queue.asyncAfter(deadline: .now() + (due - now)) { [weak self] in
+                    guard let self else { return }
+                    self.moveFlushScheduled = false
+                    self.flushPendingMove()
                 }
             }
         }
@@ -3892,14 +4329,27 @@ final class StreamClient: ObservableObject {
     static let reverseScrollKey = "Sill.reverseScroll"
     static var reverseScrollOn: Bool { UserDefaults.standard.bool(forKey: reverseScrollKey) }
 
+    /// This device's switch for Hold, Then Drag (the Settings panel's This iPad group; issue #178, PR #292):
+    /// `TouchHold.defaultOn` (on, Noah 2026-11-20) unless set, so never set is on and turned off stays off.
+    /// On, a finger held on the picture and then moved drags with the left button, and one lifted where it
+    /// was pressed right-clicks at the lift; off, the hold right-clicks at once, as before. The device's
+    /// own preference, never sent to the Mac; read as each hold on the picture begins (`InputOverlayView`).
+    static var holdThenDragOn: Bool {
+        // `bool(forKey:)`, not `as? Bool`: a launch argument's "0" or "1" is a string, which it reads as
+        // @AppStorage does, so the switch and the picture always agree.
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: TouchHold.key) == nil ? TouchHold.defaultOn : defaults.bool(forKey: TouchHold.key)
+    }
+
     /// This device's switch for Larger Picture (the Settings panel's This iPhone group; issue #58,
     /// docs/larger-picture-plan.md): off unless turned on. The device's own preference, never sent to
     /// the Mac; the stream screen reads it with what streams (`active`): it acts only while a window
     /// does (`PhonePortraitLayout.largerPicture(switchOn:streaming:)`).
     static let largerPictureKey = "Sill.largerPicture"
-    /// This iPad's Immersive switch (docs/immersive-plan.md): off unless turned on. The device's own
-    /// preference, never sent to the Mac; the stream screen reads it with a hardware keyboard, the
-    /// iPad's turn and what streams (`ImmersivePolicy.applies`).
+    /// This iPad's Desktop at This iPad's Size switch (docs/immersive-plan.md, now on full screen): off
+    /// unless turned on. The device's own preference; the stream screen reads it with full screen and what
+    /// streams, and the Mac hears it only as the viewport's `deviceDesktop`. The key keeps Immersive's name,
+    /// so an iPad that had Immersive on keeps it on.
     static let immersiveKey = "Sill.immersive"
 
     /// A three- or four-finger gesture a surface decided (TrackpadGestures, StrokeObserver), to the
@@ -3932,7 +4382,73 @@ final class StreamClient: ObservableObject {
         guard let move = pendingMove else { return }
         pendingMove = nil
         lastMoveAt = CACurrentMediaTime()
-        send(.input, Wire.encode(move))
+        send(move.kind, move.payload)
+    }
+
+    // MARK: - Apple Pencil (docs/pencil-pressure-plan.md §5)
+
+    /// This device's switch for the Pencil as a pen, Pencil Pressure and Tilt (the Settings panel's This
+    /// iPad group): off unless turned on (PencilSettings). The device's own preference, never sent to the
+    /// Mac; read as each stroke begins.
+    static let pencilKey = PencilSettings.pressureKey
+    /// Its four switches as the device keeps them, each its own default when never set.
+    static var pencilSettings: PencilSettings {
+        let defaults = UserDefaults.standard
+        return PencilSettings(stored: { defaults.object(forKey: $0) == nil ? nil : defaults.bool(forKey: $0) })
+    }
+
+    /// Whether a Pencil's next stroke goes to the Mac as a pen's (kind 45) rather than the mouse's
+    /// (kind 8): the switch on, and a Mac whose window list says it takes one. Main thread.
+    var pencilAsPen: Bool {
+        PenStrokes.penMode(switchOn: Self.pencilSettings.pressure, connected: connected, hostPencil: hostPencil,
+                           generation: PenInput.generation)
+    }
+
+    /// One Pencil message to the Mac (kind 45), as `sendInput` sends kind 8: it counts as input for the
+    /// tour's rule and hands this device the pointer; a hover goes as pointer moves do, the newest
+    /// only, and everything else at once, after a move or hover still waiting. Main thread.
+    func sendPen(_ input: PenInput) {
+        lastInputAt = ProcessInfo.processInfo.systemUptime
+        #if DEBUG
+        if inputPaused { print("tour: INPUT SENT WHILE THE TOUR SHOWED: pen \(input.phase)") }
+        #endif
+        let payload = Wire.encode(input)
+        let place = input.samples?.last.map { CGPoint(x: $0.x, y: $0.y) }
+        let latestOnly = input.phase == PenInput.hover
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.pointerNote(place.map { .pointer($0) } ?? .other, "a Pencil's \(input.phase)")
+            if latestOnly {
+                self.sendLatest(.pen, payload)
+            } else {
+                self.flushPendingMove()
+                self.send(.pen, payload)
+            }
+        }
+    }
+
+    /// The Pencil's tip on the glass, for the fingers that say nothing meanwhile (PenStrokes.Palm):
+    /// shared by the stream's overlay, which sees the Pencil, and the portrait trackpad under it,
+    /// where the hand that holds it rests. Main thread.
+    private var palm = PenStrokes.Palm()
+
+    /// The Pencil's tip landed (`true`) or lifted, at `time` (a touch's clock).
+    func pencilTouching(_ touching: Bool, at time: TimeInterval) { palm.pencil(touching: touching, at: time) }
+
+    /// Whether a finger stroke that began at `began` (a touch's clock) says nothing: a resting palm, while
+    /// the Pencil goes as a pen and Ignore Fingers While Drawing is on (PencilSettings.palmRule). Else a
+    /// finger is a finger, as with a Pencil that is the mouse.
+    func fingersSilent(strokeBeganAt began: TimeInterval) -> Bool {
+        Self.pencilSettings.palmRule(penMode: pencilAsPen) && palm.silent(strokeBeganAt: began)
+    }
+
+    /// What the stream's surfaces need of this client for a Pencil.
+    var penLink: PenLink {
+        PenLink(asPen: { [weak self] in self?.pencilAsPen ?? false },
+                send: { [weak self] in self?.sendPen($0) },
+                touching: { [weak self] in self?.pencilTouching($0, at: $1) },
+                fingersSilent: { [weak self] in self?.fingersSilent(strokeBeganAt: $0) ?? false },
+                settings: { Self.pencilSettings })
     }
 
     private func send(_ kind: StreamMessageKind, _ payload: Data) {
@@ -4025,9 +4541,10 @@ final class StreamClient: ObservableObject {
         presence.follow(pointerFeed.current)
         guard presence.recentresOnNewFrame(now: ProcessInfo.processInfo.systemUptime) else { return }
         setOwnPointer(CGPoint(x: 0.5, y: 0.5), from: presence.origin)
-        // While the tour shows nothing goes to the Mac as input: its cursor follows at the end.
-        if inputPaused { pointerMoveOwed = true; return }
-        sendInput(.pointer(.move, x: 0.5, y: 0.5))
+        // While the tour shows nothing goes to the Mac as input, nor while Picture in Picture shows the
+        // picture outside Sill's window (#291): its cursor follows at the end.
+        if deviceInputHeld { pointerMoveOwed = true; return }
+        sendInput(.pointer(.move, x: 0.5, y: 0.5), byPerson: false)
     }
 
     /// A new session, or none (a new dial, a remote dial's winner, tearDown): the Mac has the pointer
@@ -4060,16 +4577,24 @@ final class StreamClient: ObservableObject {
     /// position among those it sent lately (a hand-over's carry-over reads them); main is told only
     /// when the pointer came here with it.
     private func pointerNoteSent(_ event: InputEvent) {
-        let sent: PointerFeedState.Sent
         switch event {
-        case .pointer(_, let x, let y): sent = .pointer(CGPoint(x: x, y: y))
-        case .scroll(let x, let y, _, _), .scrollGesture(_, let x, let y), .magnify(_, let x, let y, _):
-            sent = .scroll(CGPoint(x: x, y: y))
-        case .text, .key: sent = .other
+        case .pointer(let action, let x, let y): pointerNote(.pointer(CGPoint(x: x, y: y)), "a pointer \(action)")
+        case .scroll(let x, let y, _, _): pointerNote(.scroll(CGPoint(x: x, y: y)), "a scroll")
+        case .scrollGesture(let phase, let x, let y): pointerNote(.scroll(CGPoint(x: x, y: y)), "a scroll's \(phase)")
+        case .text: pointerNote(.other, "text")
+        case .key(let usage, let down, _): pointerNote(.other, "key \(usage) \(down ? "down" : "up")")
+        case .magnify(let phase, let x, let y, _): pointerNote(.scroll(CGPoint(x: x, y: y)), "a pinch's \(phase)")
+        case .rotate(let phase, let x, let y, _): pointerNote(.scroll(CGPoint(x: x, y: y)), "a turn's \(phase)")
         }
+    }
+
+    /// The same for what was sent, whichever kind carried it (a Pencil's message is a pointer event at
+    /// its last sample; its leave has no place). `what` names it for a debug build's console only.
+    private func pointerNote(_ sent: PointerFeedState.Sent, _ what: @autoclosure () -> String) {
         guard pointerFeed.sent(sent, now: CACurrentMediaTime()) else { return }
         #if DEBUG
-        print("pointer: this device has it")
+        // What took it, so a console says which input went (full screen's swipe in sends none).
+        print("pointer: this device has it (\(what()))")
         #endif
         DispatchQueue.main.async { self.renderPointer() }
     }
@@ -4122,8 +4647,9 @@ final class StreamClient: ObservableObject {
     #if DEBUG
     /// The layout harness (`-SillPointer`, ContentView): the mock's pointer in one of the plan's
     /// states, as the feed and this device's input would leave it: `mac@X,Y` (the Mac has it, over
-    /// the stream), `hidden` (the Mac has it, off the stream), `device@X,Y` (this device's trackpad)
-    /// or `pencil@X,Y` (its Pencil); `pencilShows` is Q2's flip (`-SillPencilPointer 1`). False for
+    /// the stream), `hidden` (the Mac has it, off the stream), `device@X,Y` (this device's trackpad),
+    /// `pencil@X,Y` (its Pencil) or `pen@X,Y` (its Pencil hovering as a pen); `pencilShows` is Q2's
+    /// flip (`-SillPencilPointer 1`). False for
     /// a state it does not know. Main thread.
     func debugSeedPointer(_ state: String, pencilShows: Bool) -> Bool {
         let parts = state.lowercased().split(separator: "@", maxSplits: 1).map(String.init)
@@ -4145,6 +4671,10 @@ final class StreamClient: ObservableObject {
         case ("pencil", let p?):
             _ = pointerFeed.sent(.pointer(p), now: CACurrentMediaTime())
             presence.setOwn(p, from: .pencil)
+        case ("pen", let p?):
+            _ = pointerFeed.sent(.pointer(p), now: CACurrentMediaTime())
+            presence.setOwn(p, from: .penHover)
+            presence.cursorIsAppOwn = true   // over an app's own cursor (a brush outline), where it shows
         default:
             return false
         }
@@ -4203,6 +4733,9 @@ final class StreamClient: ObservableObject {
         case .parameterSets:
             if let ps = ParameterSets(encoded: data) {
                 lastParameterSets = ps
+                if data != lastParameterSetsData { framesSinceKeyframe += 1 }   // a new picture: the kept keyframe is not it
+                lastParameterSetsData = data
+                recordingTap?.parameterSets(data, arrival: CACurrentMediaTime())
                 onParameterSets?(ps)
             }
         case .frame:
@@ -4213,8 +4746,10 @@ final class StreamClient: ObservableObject {
             let age = (Date().timeIntervalSince1970 - header.timestamp) * 1000
             if age.isFinite { frameAgeSamples.append(min(max(age, 0), Self.sampleCeilingMs)) }
             frameCounter += 1
+            let arrival = CACurrentMediaTime()
+            framesSinceKeyframe = header.isKeyframe ? 0 : framesSinceKeyframe + 1
             if header.isKeyframe, let ps = lastParameterSets {
-                lastKeyframe = (data, ps)       // the tile's picture (ConnectionList); its payload, not a copy
+                lastKeyframe = (data, ps, header.timestamp, arrival)   // the tile's picture (ConnectionList); its payload, not a copy
                 if let token = keyframeWanted {
                     keyframeWanted = nil
                     DispatchQueue.main.async { self.freshKeyframeCame(token, timedOut: false) }
@@ -4226,6 +4761,9 @@ final class StreamClient: ObservableObject {
                 DispatchQueue.main.async { self.lockShadeChanged(LockedMac.shade(self.lockShade, frameIsKeyframe: true)) }
             }
             frameForSound(header)
+            // The recording takes every frame as it came, before the display's own waits (Picture in Picture's
+            // pause, a flushed layer, a locked Mac's blank): docs/recording-plan.md, rule 5.
+            recordingTap?.frame(data, stamp: header.timestamp, isKeyframe: header.isKeyframe, arrival: arrival)
             onFrame?(data, header.isKeyframe)
         case .windowList:
             guard let list = Wire.decode(WindowList.self, from: data) else { return }
@@ -4234,10 +4772,14 @@ final class StreamClient: ObservableObject {
             // before any later frame (the Mac sends a black placeholder; an older one's last frame would stay
             // otherwise), and after the unlock the first keyframe ends the cover. This session's own screen
             // locked: the Mac streams its lock screen, so the picture stays.
+            // The off-console view (docs/off-console-plan.md): the Mac shows this session anyway, so its picture
+            // stays and nothing covers it (LockedMac.covers).
             let why = LockedMac.why(list)
+            let view = LockedMac.view(list)
             let wasOffConsole = offConsoleListed
-            if why == .otherUser, !wasOffConsole { onBlank?() }
-            offConsoleListed = why == .otherUser
+            let covered = LockedMac.covers(why, view: view)
+            if covered, !wasOffConsole { onBlank?() }
+            offConsoleListed = covered
             // The cover ends at the first keyframe after the Mac's picture comes back (LockedMac.shade): an
             // unlock, or this session back on the console with its screen locked, whose lock screen streams
             // (Noah's switch back of 2026-11-01: the list said locked, the lock screen's keyframe came, and
@@ -4262,8 +4804,7 @@ final class StreamClient: ObservableObject {
                 if self.hostVersion != list.hostVersion { self.hostVersion = list.hostVersion }
                 if self.hostProtocol != list.protocol { self.hostProtocol = list.protocol }
                 if self.hostGestures != list.gestures { self.hostGestures = list.gestures }
-                if self.hostMagnify != list.magnify { self.hostMagnify = list.magnify }
-                if self.hostFileDrop != (list.fileDrop == true) { self.hostFileDrop = (list.fileDrop == true) }
+                if self.hostPinch != list.pinch { self.hostPinch = list.pinch }
                 if self.hostMicrophone != list.microphone {
                     self.hostMicrophone = list.microphone
                     self.updateMicrophoneCapture()
@@ -4273,15 +4814,21 @@ final class StreamClient: ObservableObject {
                     self.updateCameraCapture()
                 }
                 self.hostKeyRepeat = list.keyRepeat
+                if self.hostRecordings != list.recordings { self.hostRecordings = list.recordings }
+                self.desktopStopsChanged(list)
                 // A locked Mac's list has no windows: the drawer and the panel say why, the cover over the
                 // stream too (LockedMac).
                 if self.lockWhy != why { self.lockWhy = why }
-                self.lockShadeChanged(LockedMac.shade(self.lockShade, list: why))
+                if self.lockView != view { self.lockView = view }
+                self.lockShadeChanged(LockedMac.shade(self.lockShade, list: why, view: view))
                 #if DEBUG
-                print("lock: list \(list.locked == true ? "locked" : "unlocked")\(list.offConsole == true ? ", off console" : ""); cover \(self.lockShade.map { "\($0)" } ?? "none")")
+                print("lock: list \(list.locked == true ? "locked" : "unlocked")\(list.offConsole == true ? ", off console" : "")\(view ? ", the off-console view" : ""); cover \(self.lockShade.map { "\($0)" } ?? "none")")
                 #endif
                 // The clipboard: subscribe (or stop) as the Mac's word and this device's switch say.
                 self.hostClipboardChanged(list.clipboard)
+                if self.hostPencil != list.pencil { self.hostPencil = list.pencil }
+                // Files and photos: what the rows and the share sheet's question offer.
+                self.hostFilesChanged(list.files)
                 if !self.sessionListed {
                     self.sessionListed = true
                     #if DEBUG
@@ -4378,9 +4925,20 @@ final class StreamClient: ObservableObject {
         case .appList:
             guard let apps = Wire.decode([AppInfo].self, from: data) else { return }
             DispatchQueue.main.async { self.apps = apps }
+        case .cursorKind:
+            // Kept until the kind 14 it comes before, so the shape and whether it is a standard cursor
+            // change together (PointerPresence.cursorIsAppOwn).
+            pendingCursorKind = Wire.decode(CursorKind.self, from: data)
         case .cursorShape:
+            let kind = pendingCursorKind
+            pendingCursorKind = nil
             guard let (hotspot, size, png) = CursorShapeBlob.decode(data), let image = UIImage(data: png) else { return }
-            DispatchQueue.main.async { self.cursorShape = CursorShape(image: image, hotspot: hotspot, size: size) }
+            DispatchQueue.main.async {
+                self.cursorShape = CursorShape(image: image, hotspot: hotspot, size: size)
+                // None before it (a Mac from before kind 50): a standard cursor, as far as the Pencil goes.
+                let appOwn = kind?.standard == false
+                if self.presence.cursorIsAppOwn != appOwn { self.presence.cursorIsAppOwn = appOwn; self.renderPointer() }
+            }
         case .macPointer:
             receivePointer(data)
         case .audio:
@@ -4431,13 +4989,26 @@ final class StreamClient: ObservableObject {
                 self.goodbye = goodbye
             }
         case .clipboard:
-            // Text copied on the Mac (StreamClient+Clipboard): written to this device's clipboard while
-            // its switch is on. Only from the current connection.
+            // Text or an image copied on the Mac (StreamClient+Clipboard): written to this device's clipboard
+            // while its switch is on. Only from the current connection. Decoded once, off the main thread and
+            // off this connection's queue, in order (an image is up to 11 MB of JSON: #300's D7).
             let from = connection
-            DispatchQueue.main.async {
-                guard self.connection === from else { return }
-                self.receiveClipboard(data)
+            Self.clipboardDecoding.async {
+                let clip = Wire.decode(Clipboard.self, from: data)
+                DispatchQueue.main.async {
+                    guard self.connection === from else { return }
+                    self.receiveClipboard(clip)
+                }
             }
+        case .fileTransfer:
+            // A transfer either way (StreamClient+Files, DeviceFiles): to the Mac, its answer, acknowledgements,
+            // `done` or a cancel; from it, its offer, each file's end or a cancel; for this connection only.
+            guard let t = FileTransfer.parse(data), let from = connection else { return }
+            deviceFiles.received(t, from: from)
+        case .fileChunk:
+            // A part of a file from the Mac (DeviceFiles writes it on its own queue, never this one or the main).
+            guard let from = connection else { return }
+            deviceFiles.receivedPart(data, from: from)
         case .macMenu:
             // The Mac's menus: a top level, or the answer to one of this connection's kind 27s or 25s
             // (MacMenuState). One that does not decode is dropped: its completion times out.
@@ -4613,6 +5184,7 @@ extension StreamClient {
         if !refused.isEmpty { settingsRefusals += 1 }
         scheduleSettingsExpiry()
         rememberDirectWireless(state)
+        updateFilesContext()
         #if DEBUG
         logLink(from: linkBefore, to: state.link)
         #endif

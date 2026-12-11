@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import CoreAudio
 import AudioToolbox
+import SillAudio
 
 /// What a tap takes: every app's sound but Sill's, or one app's (no availability limit, so the
 /// coordinator can name it on any macOS).

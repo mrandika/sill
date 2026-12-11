@@ -115,10 +115,20 @@ public struct Hello: Codable, Sendable, Equatable {
     /// ["aac-eld"]). Nil from a device that plays none, every device before 2026-09-27: a host sends
     /// it no kind 43 (Audio.swift).
     public var audio: [String]?
+    /// 1 from a device that shows a Mac's off-console view (`WindowList.offConsoleView`, LockedMac.viewGeneration;
+    /// docs/off-console-plan.md): a host sends it the view's list. Nil from every device before: a host sends
+    /// it the locked list without windows, as Sill for Mac 0.6.0 does.
+    public var offConsoleView: Int?
+    /// 1 from a device that takes files from the Mac (kinds 34 and 49, Files.swift; docs/files-plan.md): a
+    /// host offers it the files its person sends and answers its pick. Nil from every device before: a host
+    /// sends it neither kind.
+    public var files: Int?
 
     public init(appVersion: String? = nil, build: String? = nil, protocol: Int? = nil, device: String? = nil,
-                audio: [String]? = nil) {
+                audio: [String]? = nil, offConsoleView: Int? = nil, files: Int? = nil) {
         self.appVersion = appVersion; self.build = build; self.protocol = `protocol`; self.device = device
         self.audio = audio
+        self.offConsoleView = offConsoleView
+        self.files = files
     }
 }

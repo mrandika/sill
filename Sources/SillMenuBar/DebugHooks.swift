@@ -16,7 +16,17 @@ import StreamProtocol
 ///                                              awayBitrate, awayCaptureScale,
 ///                                              prioritizeSpeed, virtualDisplay, directWireless,
 ///                                              sendAudio, remoteAccess, remotePort, internetAccess,
-///                                              shareClipboard, remoteAddressName=host[:port],
+///                                              shareClipboard, shareClipboardImages, offConsoleView, lockAfterSession,
+///                                              lockSleepsDisplay, lockOnlyAfterAway, lockWait=5|30,
+///                                              darkenScreen=off|away|any, darkenKeysLock,
+///                                              darkenHidesPointer, darkenWait=5|30,
+///                                              darkenCoversDrops, darkenVoiceOverLocks,
+///                                              lockNotAfterUnlockHere, darkenSilencesSpeakers (the bare
+///                                              binary only ever says what it would darken),
+///                                              headlessDisplay, virtualDesktop,
+///                                              virtualDesktopSize=device|main|WxH@S, virtualDesktopHz=0|30|60|120,
+///                                              virtualDesktopApps, virtualDesktopWait=5|30,
+///                                              remoteAddressName=host[:port],
 ///                                              updateCheck, showPairingWindowToScreenSharing=0|1,
 ///                                              requirePairing=0|1). Saved like any change
 ///                                              (requirePairing in the identity store: memory, or
@@ -332,7 +342,7 @@ enum DebugHooks {
                 $0.rawValue.lowercased().hasPrefix(word) || $0.title.lowercased().replacingOccurrences(of: " ", with: "").hasPrefix(word)
             }
             guard matches.count == 1, let tab = matches.first else {
-                print("SillSettingsAfter: “\(parts[1])” is no step: a tab (general, devices, streaming, virtual display, permissions, remote access, or the start of one), close, report, end or height=<points>")
+                print("SillSettingsAfter: “\(parts[1])” is no step: a tab (general, devices, streaming, displays or virtual display, permissions, remote access, or the start of one), close, report, end or height=<points>")
                 return nil
             }
             return (parts[0], delay, .tab(tab))
@@ -369,6 +379,31 @@ enum DebugHooks {
         case "remotePort": if let v = Int(value) { config.remotePort = v }
         case "internetAccess": config.internetAccess = flag
         case "shareClipboard": config.shareClipboard = flag
+        case "shareClipboardImages": config.shareClipboardImages = flag
+        case "offConsoleView": config.offConsoleView = flag
+        case "lockAfterSession": config.lockAfterSession = flag
+        case "lockSleepsDisplay": config.lockSleepsDisplay = flag
+        case "lockOnlyAfterAway": config.lockOnlyAfterAway = flag
+        case "lockWait":
+            if let wait = Int(value).flatMap(HostConfig.LockWait.init(rawValue:)) { config.lockWait = wait } else { print("SillSetAfter: lockWait=5 or 30") }
+        case "darkenScreen":
+            if let scope = HostConfig.Darken(rawValue: value) { config.darkenScreen = scope } else { print("SillSetAfter: darkenScreen=off, away or any") }
+        case "darkenKeysLock": config.darkenKeysLock = flag
+        case "headlessDisplay": config.headlessDisplay = flag
+        case "virtualDesktop": config.virtualDesktop = flag
+        case "virtualDesktopSize": config.virtualDesktopSize = value
+        case "virtualDesktopHz": if let v = Int(value) { config.virtualDesktopHz = v }
+        case "darkenHidesPointer": config.darkenHidesPointer = flag
+        case "darkenCoversDrops": config.darkenCoversDrops = flag
+        case "darkenVoiceOverLocks": config.darkenVoiceOverLocks = flag
+        case "darkenSilencesSpeakers": config.darkenSilencesSpeakers = flag
+        case "lockNotAfterUnlockHere": config.lockNotAfterUnlockHere = flag
+        case "darkenWait":
+            if let wait = Int(value).flatMap(HostConfig.DarkenWait.init(rawValue:)) { config.darkenWait = wait } else { print("SillSetAfter: darkenWait=5 or 30") }
+        case "virtualDesktopApps": config.virtualDesktopApps = flag
+        case "shareFiles": config.shareFiles = flag
+        case "virtualDesktopWait":
+            if let wait = Int(value).flatMap(HostConfig.VirtualDesktopWait.init(rawValue:)) { config.virtualDesktopWait = wait } else { print("SillSetAfter: virtualDesktopWait=5 or 30") }
         case "remoteAddressName": addressName = value
         case "requirePairing": requirePairing = flag
         case "updateCheck": updateCheck = flag
@@ -401,12 +436,65 @@ enum DebugHooks {
         for sample in devicesPaneSamples() {
             let pane = DevicesPane(status: sample.status, requirePairing: .constant(sample.requirePairing),
                                    showPairingWindowToScreenSharing: .constant(sample.showPairingWindowToScreenSharing),
-                                   requirePairingProblem: nil, actions: DevicesPane.Actions(), now: previewNow)
+                                   offConsoleView: .constant(sample.offConsoleView),
+                                   lockAfterSession: .constant(sample.lockAfterSession),
+                                   lockSleepsDisplay: .constant(sample.lockSleepsDisplay),
+                                   lockOnlyAfterAway: .constant(sample.lockOnlyAfterAway),
+                                   lockWait: .constant(sample.lockWait),
+                                   darkenScreen: .constant(sample.darkenScreen),
+                                   darkenOnlyAway: .constant(sample.darkenOnlyAway),
+                                   darkenKeysLock: .constant(sample.darkenKeysLock),
+                                   darkenHidesPointer: .constant(sample.darkenHidesPointer),
+                                   darkenWait: .constant(sample.darkenWait),
+                                   darkenCoversDrops: .constant(sample.darkenCoversDrops),
+                                   darkenVoiceOverLocks: .constant(sample.darkenVoiceOverLocks),
+                                   lockNotAfterUnlockHere: .constant(sample.lockNotAfterUnlockHere),
+                                   darkenSilencesSpeakers: .constant(sample.darkenSilencesSpeakers),
+                                   systemAudio: sample.systemAudio,
+                                   requirePairingProblem: nil, privacyLock: sample.privacyLock,
+                                   accessibility: sample.accessibility,
+                                   actions: DevicesPane.Actions(), now: previewNow)
                 .formStyle(.grouped)
                 .frame(width: 520)
                 .background(Color(nsColor: .windowBackgroundColor))
             for (name, appearance) in appearances {
                 render(pane, appearance: appearance, to: out.appendingPathComponent("pane-devices-\(sample.name)-\(name).png"))
+            }
+        }
+        // Run 9 of PR #400 (AGENT-RULES rule 16): System Audio Recording's row in each state it shows
+        // (pane-permissions-audio-<state>); the live pane shows this Mac's own.
+        for (state, access) in [("allowed", DarkenPolicy.Speakers.Access.allowed), ("notasked", .notAsked), ("denied", .denied),
+                                ("unknown", .unknown)] {
+            for (name, appearance) in appearances {
+                render(Form {
+                    PermissionRow(title: DarkenPolicy.Speakers.rowTitle, allowed: DarkenPolicy.Speakers.rowAllowed(access),
+                                  explanation: DarkenPolicy.Speakers.rowExplanation, button: DarkenPolicy.Speakers.rowButton(access)) {}
+                }
+                .formStyle(.grouped).frame(width: 520).background(Color(nsColor: .windowBackgroundColor)),
+                       appearance: appearance, to: out.appendingPathComponent("pane-permissions-audio-\(state)-\(name).png"))
+            }
+        }
+        // Virtual Display while Sill's own display shows on a Mac with no working screen (PR #200), and while the
+        // guard for #380 holds (pane-virtualDisplay-<state>).
+        for (state, status) in noScreenPaneSamples() {
+            for (name, appearance) in appearances {
+                render(SettingsPane(tab: .virtualDisplay, model: model, previewStatus: status)
+                        .background(Color(nsColor: .windowBackgroundColor)),
+                       appearance: appearance, to: out.appendingPathComponent("pane-virtualDisplay-\(state)-\(name).png"))
+            }
+        }
+        // Displays' Virtual Desktop section in each of its states (phase 2b; pane-virtualDesktop-<state>).
+        for sample in virtualDesktopSamples() {
+            let section = Form {
+                VirtualDesktopSection(on: .constant(sample.on), apps: .constant(sample.apps), wait: .constant(sample.wait),
+                                      size: .constant(sample.size), hz: .constant(sample.hz), snapshot: sample.status, accessibility: sample.accessibility,
+                                      tryAgain: nil, known: sample.known, draft: sample.draft)
+            }
+                .formStyle(.grouped)
+                .frame(width: 520)
+                .background(Color(nsColor: .windowBackgroundColor))
+            for (name, appearance) in appearances {
+                render(section, appearance: appearance, to: out.appendingPathComponent("pane-virtualDesktop-\(sample.name)-\(name).png"))
             }
         }
         // General while the macOS firewall blocks Sill's executable (the report's Mac), and the line alone
@@ -416,6 +504,15 @@ enum DebugHooks {
                                 previewFirewall: firewallSamples[0].verdict)
                     .background(Color(nsColor: .windowBackgroundColor)),
                    appearance: appearance, to: out.appendingPathComponent("pane-general-firewall-\(name).png"))
+        }
+        // What a person at a dark Mac sees on each display (DarkenPolicy's hint, PrivacyCurtain.swift's view at a
+        // 1512×982 pt screen's size), drawn offscreen like every preview here: never a window.
+        for (hintName, hint) in [("lock", DarkenPolicy.Hint.lock), ("pass", DarkenPolicy.Hint.pass), ("left", DarkenPolicy.Hint.left(5))] {
+            let view = CurtainView.preview(size: NSSize(width: 1512, height: 982), hint: hint)
+            if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                view.cacheDisplay(in: view.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: out.appendingPathComponent("privacy-hint-\(hintName).png"))
+            }
         }
         for (sampleName, verdict) in firewallSamples {
             let section = Form { FirewallSection(verdict: verdict) }
@@ -427,19 +524,48 @@ enum DebugHooks {
             }
         }
         // General's clipboard section in each of macOS's answers (ClipboardPolicy.MacAccess), and with
-        // the switch off, when it says nothing of them.
-        let clipboardSamples: [(String, Bool, ClipboardPolicy.MacAccess)] = [
-            ("allowed", true, .allowed), ("notasked", true, .notAsked), ("asks", true, .asks), ("denied", true, .denied),
-            ("off-denied", false, .denied),
+        // the switch off, when it says nothing of them; Include images on under it, and off
+        // ("images-off"), and dimmed with the switch off.
+        let clipboardSamples: [(String, Bool, Bool, ClipboardPolicy.MacAccess)] = [
+            ("allowed", true, true, .allowed), ("notasked", true, true, .notAsked), ("asks", true, true, .asks),
+            ("denied", true, true, .denied), ("off-denied", false, true, .denied), ("images-off", true, false, .allowed),
         ]
-        for (sampleName, on, access) in clipboardSamples {
-            let section = Form { ClipboardSection(shareClipboard: .constant(on), access: access) }
+        for (sampleName, on, images, access) in clipboardSamples {
+            let section = Form { ClipboardSection(shareClipboard: .constant(on), images: .constant(images), access: access) }
                 .formStyle(.grouped)
                 .frame(width: 520)
                 .background(Color(nsColor: .windowBackgroundColor))
             for (name, appearance) in appearances {
                 render(section, appearance: appearance, to: out.appendingPathComponent("pane-clipboard-\(sampleName)-\(name).png"))
             }
+        }
+        // Files from devices (docs/files-plan.md §9): the switch on and off, the default folder and another.
+        let filesSamples: [(String, Bool, String?)] = [("on", true, nil), ("off", false, nil), ("folder", true, "/Volumes/Stick/From iPad")]
+        for (sampleName, on, folder) in filesSamples {
+            let section = Form { FilesSection(shareFiles: .constant(on), folderPath: .constant(folder)) }
+                .formStyle(.grouped)
+                .frame(width: 520)
+                .background(Color(nsColor: .windowBackgroundColor))
+            for (name, appearance) in appearances {
+                render(section, appearance: appearance, to: out.appendingPathComponent("pane-files-\(sampleName)-\(name).png"))
+            }
+        }
+        // AGENT-RULES rule 16: Removable Volumes' row in Settings › Permissions in each state
+        // (pane-permissions-volumes-<state>; the live pane shows this Mac's own), and the files section with a folder
+        // on another disk while it is refused (pane-files-folder-refused).
+        for (state, access) in [("allowed", RemovableVolumesPermission.Access.allowed), ("notasked", .notAsked),
+                                ("denied", .denied), ("unknown", .unknown)] {
+            for (name, appearance) in appearances {
+                render(Form { RemovableVolumesRow(access: access) {} }
+                    .formStyle(.grouped).frame(width: 520).background(Color(nsColor: .windowBackgroundColor)),
+                       appearance: appearance, to: out.appendingPathComponent("pane-permissions-volumes-\(state)-\(name).png"))
+            }
+        }
+        for (name, appearance) in appearances {
+            render(Form { FilesSection(shareFiles: .constant(true), folderPath: .constant("/Volumes/Stick/From iPad"),
+                                       removableVolumes: .denied) }
+                .formStyle(.grouped).frame(width: 520).background(Color(nsColor: .windowBackgroundColor)),
+                   appearance: appearance, to: out.appendingPathComponent("pane-files-folder-refused-\(name).png"))
         }
         for sample in updatePaneSamples() {
             let section = Form { UpdatesSection(pane: sample.pane, automatic: .constant(sample.automatic)) }
@@ -449,6 +575,28 @@ enum DebugHooks {
             for (name, appearance) in appearances {
                 render(section, appearance: appearance, to: out.appendingPathComponent("pane-updates-\(sample.name)-\(name).png"))
             }
+        }
+        // Update Now's states, as a build with an update key draws them (this branch's builds have none).
+        let offered = updatePaneSamples().first { $0.name == "available" }!.pane
+        for sample in updateNowSamples() {
+            // "auto-updated" runs the version it updated to, and "nightly-running-off" a nightly newer than any
+            // release: the check's line is the up-to-date one.
+            let checkPane = ["auto-updated", "nightly-running-off"].contains(sample.name)
+                ? updatePaneSamples().first { $0.name == "uptodate" }!.pane : offered
+            let section = Form { UpdatesSection(pane: checkPane, install: sample.install, installAvailable: true, automatic: .constant(sample.checkOn),
+                                                autoSwitch: sample.autoSwitch, autoUpdate: .constant(sample.autoOn),
+                                                nightlySwitch: sample.nightlySwitch, nightly: .constant(sample.nightlyOn)) }
+                .formStyle(.grouped)
+                .frame(width: 520)
+                .background(Color(nsColor: .windowBackgroundColor))
+            for (name, appearance) in appearances {
+                render(section, appearance: appearance, to: out.appendingPathComponent("pane-update-now-\(sample.name)-\(name).png"))
+            }
+            // Larger text: SwiftUI on macOS has no Dynamic Type for a Settings form (dynamicTypeSize renders the
+            // same, byte for byte), so the section's own text is set at 17 points instead of 13, to see every row
+            // wrap rather than cut off at the pane's width.
+            render(section.font(.system(size: 17)), appearance: .aqua,
+                   to: out.appendingPathComponent("pane-update-now-\(sample.name)-light-larger.png"))
         }
         for sample in remotePaneSamples() {
             let pane = RemoteAccessPane(status: sample.status, remoteAccess: .constant(sample.status.remoteAccess),
@@ -482,7 +630,8 @@ enum DebugHooks {
         let login = LoginState(available: true, on: false, needsApproval: false, error: nil)
         for sample in samples() {
             let p = StatusText.present(snapshot: sample.snapshot, permissions: sample.permissions,
-                                       startupError: sample.startupError, hasCoordinator: true, now: previewNow)
+                                       startupError: sample.startupError, hasCoordinator: true, now: previewNow,
+                                       virtualDesktopOn: sample.snapshot.sillDisplay?.virtualDesktop == true)
             for (name, appearance) in appearances {
                 render(StatusCard(presentation: p).padding(.vertical, 4).background(Color(nsColor: .windowBackgroundColor)),
                        appearance: appearance, to: out.appendingPathComponent("card-\(sample.name)-\(name).png"))
@@ -490,6 +639,7 @@ enum DebugHooks {
             var config = model.settings.config
             config.virtualDisplay = sample.snapshot.virtualDisplayOn     // the checkmarks match the sample
             config.sendAudio = sample.snapshot.audio != nil
+            config.virtualDesktop = sample.snapshot.sillDisplay?.virtualDesktop == true
             let entries = MenuBuilder.entries(presentation: p, config: config, login: login, permissions: sample.permissions)
             menuText += "=== \(sample.name) (glyph: \(p.glyph), tooltip: \(p.tooltip))\n"
             menuText += MenuBuilder.dump(entries, card: p) + "\n"
@@ -510,6 +660,19 @@ enum DebugHooks {
                                               update: (offer: previewOffer, running: SillVersion("0.3.0")!))
             menuText += "=== update-available (glyph: \(p.glyph), tooltip: \(p.tooltip))\n"
             menuText += MenuBuilder.dump(entries, card: p) + "\n"
+            // With Update Now (a build with an update key): the item opens Settings, and says an update's step.
+            let installStates: [(String, MenuBuilder.UpdateMenuState)] = [
+                ("update-now-available", MenuBuilder.UpdateMenuState(phase: .idle, available: true)),
+                ("update-now-refused", MenuBuilder.UpdateMenuState(phase: .idle, available: true, refusal: .notWritable("/Applications"))),
+                ("update-now-downloading", MenuBuilder.UpdateMenuState(phase: .downloading(received: 2_400_000, total: 5_920_002), available: true)),
+                ("update-now-waiting", MenuBuilder.UpdateMenuState(phase: .waiting, available: true)),
+            ]
+            for (label, install) in installStates {
+                let entries = MenuBuilder.entries(presentation: p, config: model.settings.config, login: login, permissions: idle.permissions,
+                                                  update: (offer: previewOffer, running: SillVersion("0.3.0")!), install: install)
+                menuText += "=== \(label) (glyph: \(p.glyph), tooltip: \(p.tooltip))\n"
+                menuText += MenuBuilder.dump(entries, card: p) + "\n"
+            }
         }
         try? menuText.write(to: out.appendingPathComponent("menu.txt"), atomically: true, encoding: .utf8)
         renderGlyphSheet(to: out.appendingPathComponent("glyphs.png"))
@@ -664,6 +827,78 @@ enum DebugHooks {
                 ("both", judged("both", installed)), ("all", judged("all", installed)), ("quoted", judged("executable", spaced))]
     }()
 
+    /// Virtual Display's states for a Mac with no working screen (PR #200): Sill's display sized to an iPad mini with the
+    /// Desktop streaming on it, the same kept after the iPad disconnected, and the guard for #380 holding.
+    /// The Virtual Desktop's section in Settings › Displays (phase 2b): off; on and available; on with a size chosen (5K at
+    /// Retina, wider than 4096 pixels); on and showing on an iPad mini; made and kept; without Accessibility; where it
+    /// cannot be made (Screen Recording); while the guard for #380 holds.
+    /// Custom… (part B, 2026-11-25): its fields empty with no device known; a size within the budget for the devices this
+    /// Mac knows (an iPad Pro 13-inch as it is, an iPhone 15 Pro scaled); one over the ceiling (its sentence); one in use
+    /// that this Mac's encoder takes only scaled (its note); and one an iPad mini gets scaled.
+    /// Open apps on the Virtual Desktop (2026-11-29) under the switch: on in each (its default), disabled while it is off;
+    /// and off while the Virtual Desktop shows on an iPad mini (`apps-off`).
+    /// Keep it after no device shows it (2026-11-29) under them: 5 seconds in each (its default), disabled while it is off;
+    /// and 30 seconds while it is made and kept, the footnote and the status saying 30 (`kept-30`).
+    static func virtualDesktopSamples() -> [(name: String, on: Bool, apps: Bool, wait: HostConfig.VirtualDesktopWait, size: String, hz: Int,
+                                            status: HostStatusSnapshot, accessibility: Bool, known: [VirtualDesktopBudget.Device],
+                                            draft: (width: String, height: String, retina: Bool, hz: String)?)] {
+        var available = HostStatusSnapshot()
+        available.virtualDesktop = HostStatusSnapshot.VirtualDesktop(available: true, note: nil, shown: false)
+        var showing = available
+        showing.virtualDesktop.shown = true
+        showing.sillDisplay = HostStatusSnapshot.SillDisplay(widthPt: 1218, heightPt: 800, scale: 2, hz: 60, device: "iPad mini", virtualDesktop: true)
+        showing.stream = HostStatusSnapshot.Stream(kind: .desktop, title: "Whole Desktop", width: 2436, height: 1600, fps: 60,
+                                                   mbps: 15, onVirtualDisplay: false, softwareEncoder: false, onSillDisplay: true)
+        var kept = showing
+        kept.virtualDesktop.shown = false
+        kept.stream = nil
+        var noRecording = HostStatusSnapshot()
+        noRecording.virtualDesktop = HostStatusSnapshot.VirtualDesktop(available: false, note: VirtualDesktopWords.needsScreenRecording, shown: false)
+        var held = HostStatusSnapshot()
+        held.displayMakeHeld = true
+        held.virtualDesktop = HostStatusSnapshot.VirtualDesktop(available: false, note: VirtualDesktopWords.guardHolds, shown: false)
+        // Named as a device of Sill's names itself (its kind and model identifier, ClientStatsReporter.deviceName): an iPad Pro
+        // 13-inch, an iPhone 15 Pro, an iPad mini.
+        let pro13 = VirtualDesktopBudget.Device(name: "iPad (iPad16,6)", pixelWidth: 2064, pixelHeight: 2752, phone: false, fps: 120)
+        let iPhone = VirtualDesktopBudget.Device(name: "iPhone (iPhone16,1)", pixelWidth: 1179, pixelHeight: 2556, phone: true, fps: 120)
+        let mini = VirtualDesktopBudget.Device(name: "iPad (iPad14,1)", pixelWidth: 1488, pixelHeight: 2266, phone: false, fps: 60)
+        var encoderHeld = available
+        encoderHeld.virtualDesktop.encoder = VirtualDesktopBudget.Encoder(widest: 4096, fps: 38)
+        encoderHeld.virtualDesktop.encoderFor = "7680x4320@1:60"
+        return [
+            ("off", false, true, .short, "device", 0, available, true, [], nil),
+            ("on", true, true, .short, "device", 0, available, true, [], nil),
+            ("on-5k", true, true, .short, "2560x1440@2", 60, available, true, [], nil),
+            ("showing", true, true, .short, "device", 0, showing, true, [], nil),
+            ("apps-off", true, false, .short, "device", 0, showing, true, [], nil),
+            ("kept", true, true, .short, "device", 0, kept, true, [], nil),
+            ("kept-30", true, true, .long, "device", 0, kept, true, [], nil),
+            ("noaccessibility", true, true, .short, "device", 0, available, false, [], nil),
+            ("norecording", true, true, .short, "device", 0, noRecording, true, [], nil),
+            ("guard", true, true, .short, "device", 0, held, true, [], nil),
+            ("custom-empty", true, true, .short, "device", 0, available, true, [], ("", "", true, "")),
+            ("custom-within", true, true, .short, "device", 0, available, true, [pro13, iPhone], ("5504", "4128", true, "120")),
+            ("custom-over", true, true, .short, "device", 0, available, true, [pro13, iPhone], ("6016", "5000", false, "120")),
+            ("custom-encoder", true, true, .short, "7680x4320@1", 60, encoderHeld, true, [pro13], nil),
+            ("custom-scaled", true, true, .short, "device", 0, available, true, [pro13, mini, iPhone], ("7680", "2160", false, "120")),
+        ]
+    }
+
+    static func noScreenPaneSamples() -> [(String, HostStatusSnapshot)] {
+        var showing = HostStatusSnapshot()
+        showing.virtualDisplayOn = true
+        showing.sillDisplay = HostStatusSnapshot.SillDisplay(widthPt: 1218, heightPt: 800, scale: 2, hz: 60, device: "iPad mini")
+        showing.stream = HostStatusSnapshot.Stream(kind: .desktop, title: "Whole Desktop", width: 2436, height: 1600, fps: 60,
+                                                   mbps: 15, onVirtualDisplay: false, softwareEncoder: false, onSillDisplay: true)
+        var kept = showing
+        kept.stream = nil
+        var held = HostStatusSnapshot()
+        held.virtualDisplayOn = true
+        held.displayMakeHeld = true
+        held.lastStageFailure = "Sill stopped twice while making its display"
+        return [("noscreen", showing), ("noscreen-kept", kept), ("guard", held)]
+    }
+
     /// The remote device of `remote-device`, every connected device away: the away quality runs.
     private static func remoteAway() -> HostStatusSnapshot {
         var s = samples_remoteBase()
@@ -766,6 +1001,28 @@ enum DebugHooks {
         waiting.network = .waiting("POSIXErrorCode(rawValue: 50): Network is down")
         var failed = HostStatusSnapshot()
         failed.network = .failed("POSIXErrorCode(rawValue: 48): Address already in use")
+        // The off-console view (docs/off-console-plan.md): another user on the screen, this account shown.
+        var offConsoleView = streaming
+        offConsoleView.offConsoleView = true
+        // A Mac with no working screen (PR #200): the Desktop on Sill's own display, sized to the iPad mini.
+        var sillsDisplay = connected
+        sillsDisplay.devices = [ipad]
+        sillsDisplay.stream = HostStatusSnapshot.Stream(kind: .desktop, title: "Whole Desktop", width: 2436, height: 1600, fps: 60,
+                                                        mbps: 15, onVirtualDisplay: false, softwareEncoder: false, onSillDisplay: true)
+        sillsDisplay.sillDisplay = HostStatusSnapshot.SillDisplay(widthPt: 1218, heightPt: 800, scale: 2, hz: 60, device: "iPad mini")
+        sillsDisplay.encodedFPS = 60
+        // The Virtual Desktop (phase 2b): the Desktop on it, sized to the iPad mini; its menu item's subtitle says so.
+        var virtualDesktop = sillsDisplay
+        virtualDesktop.sillDisplay?.virtualDesktop = true
+        virtualDesktop.virtualDesktop = HostStatusSnapshot.VirtualDesktop(available: true, note: nil, shown: true)
+        // A device recording the stream (#284): the headline's subtitle says so and its row starts
+        // "Recording"; of two devices, only the one that records.
+        var recordingIPad = ipad
+        recordingIPad.recording = true
+        var recording = streaming
+        recording.devices = [recordingIPad]
+        var recordingTwo = two
+        recordingTwo.devices = [recordingIPad, iphone]
         return [
             Sample(name: "idle", snapshot: idle),
             Sample(name: "registering", snapshot: registering),
@@ -784,6 +1041,11 @@ enum DebugHooks {
             Sample(name: "waiting", snapshot: waiting),
             Sample(name: "failed", snapshot: failed),
             Sample(name: "startup-error", snapshot: HostStatusSnapshot(), startupError: "POSIXErrorCode(rawValue: 22): Invalid argument"),
+            Sample(name: "off-console-view", snapshot: offConsoleView),
+            Sample(name: "sills-display", snapshot: sillsDisplay),
+            Sample(name: "virtual-desktop", snapshot: virtualDesktop),
+            Sample(name: "recording", snapshot: recording),
+            Sample(name: "recording-two", snapshot: recordingTwo),
         ]
     }
 }
@@ -825,6 +1087,123 @@ extension DebugHooks {
             UpdatePaneSample(name: "testpattern", pane: pane(testPatternOnly: true)),
         ]
     }
+
+    struct UpdateNowSample {
+        var name: String
+        var install: UpdateInstallPolicy.Pane
+        /// Automatically update Sill's switch, as the section draws it.
+        var autoSwitch = UpdateAutoPolicy.Switch(shown: true, enabled: true)
+        var autoOn = false
+        /// The daily check's switch.
+        var checkOn = true
+        /// "Use nightly builds", as the section draws it (plan §16).
+        var nightlySwitch = UpdateAutoPolicy.Switch()
+        var nightlyOn = false
+    }
+
+    /// pane-update-now-*: the section with Update Now (a build with an update key), Sill 0.4 offered to
+    /// a running 0.3, in each of Update Now's states and refusals (docs/one-click-update-plan.md §4.7).
+    static func updateNowSamples() -> [UpdateNowSample] {
+        typealias P = UpdateInstallPolicy
+        typealias A = UpdateAutoPolicy
+        let v04 = previewOffer.version, now = previewNow
+        func pane(_ phase: P.Phase, mode: P.Mode = .manual, refusal: P.Refusal? = nil, keptAt: String? = nil, offered: SillVersion? = v04,
+                  automatic: P.AutomaticPane = P.AutomaticPane(), offeredBuild: Int? = nil, ownLine: Bool = false, version: SillVersion? = nil) -> P.Pane {
+            P.pane(P.State(phase: phase, mode: mode), offered: version ?? offered, running: SillVersion("0.3.0")!, available: true,
+                   refusal: refusal, keptAt: keptAt, automatic: automatic, offeredBuild: offeredBuild, ownLine: ownLine)
+        }
+        let v062 = SillVersion("0.6.2")!
+        func nightlySwitch(on: Bool) -> UpdateAutoPolicy.Switch {
+            A.nightlySwitch(available: true, keyCompiled: true, canKeep: true, on: on, runningNightly: nil)
+        }
+        // What the automatic update remembers in each sample, and its part of the pane.
+        let on = A.switched(A.Memory(), on: true)
+        func auto(_ m: A.Memory, waitUntil: Date? = nil, running: String = "0.3.0", offered: SillVersion? = v04, build: Int? = nil,
+                  release: (version: SillVersion, tag: String, waitUntil: Date?)? = nil) -> P.AutomaticPane {
+            A.pane(m, offered: offered, offeredTag: build != nil ? "nightly" : offered.map { "v\($0)" }, running: SillVersion(running), waitUntil: waitUntil,
+                   now: now, offeredBuild: build, release: release)
+        }
+        let nightlyOn = A.switchedNightly(on, on: true)
+        let tried = A.began(on, v04, now: now.addingTimeInterval(-26 * 3600))
+        let twice = A.failed(A.began(tried, v04, now: now.addingTimeInterval(-2 * 3600)), v04, why: "the download stopped")
+        let updated = A.updated(on, to: v04, at: now.addingTimeInterval(-2 * 3600))
+        let switchOn = UpdateAutoPolicy.Switch(shown: true, enabled: true)
+        return [
+            UpdateNowSample(name: "available", install: pane(.idle)),
+            UpdateNowSample(name: "refused-folder", install: pane(.idle, refusal: .notWritable("/Applications"))),
+            UpdateNowSample(name: "refused-account", install: pane(.idle, refusal: .otherAccount("Alex Example"))),
+            UpdateNowSample(name: "refused-owner", install: pane(.idle, refusal: .otherOwner("Alex Example"))),
+            UpdateNowSample(name: "refused-translocated", install: pane(.idle, refusal: .translocated)),
+            UpdateNowSample(name: "confirming", install: pane(.confirming(devices: [P.Device(key: "1", name: "iPad (iPad14,1)")]))),
+            UpdateNowSample(name: "fetching", install: pane(.fetching)),
+            UpdateNowSample(name: "downloading", install: pane(.downloading(received: 2_400_000, total: 5_920_002))),
+            UpdateNowSample(name: "downloading-start", install: pane(.downloading(received: 0, total: 0))),
+            UpdateNowSample(name: "checking", install: pane(.checking)),
+            UpdateNowSample(name: "ready", install: pane(.ready(devices: [P.Device(key: "1", name: "iPad (iPad14,1)"), P.Device(key: "2", name: "iPhone (iPhone16,1)")]))),
+            UpdateNowSample(name: "installing", install: pane(.installing)),
+            UpdateNowSample(name: "restarting", install: pane(.restarting)),
+            UpdateNowSample(name: "failed-download", install: pane(.failed(.download("The network connection was lost.")))),
+            // The two checks, named apart: Apple's (Developer ID, notarization) and Sill's update key's.
+            UpdateNowSample(name: "failed-signature", install: pane(.failed(.bundle(.wrongSigner)))),
+            UpdateNowSample(name: "failed-notarized", install: pane(.failed(.bundle(.notNotarized)))),
+            UpdateNowSample(name: "failed-codesignature", install: pane(.failed(.bundle(.invalidSignature(-67061))))),
+            UpdateNowSample(name: "failed-notsigned", install: pane(.failed(.notSigned))),
+            UpdateNowSample(name: "failed-updatekey", install: pane(.failed(.manifest(.badSignature)))),
+            UpdateNowSample(name: "failed-otherkey", install: pane(.failed(.manifest(.unknownKey("1a2b3c4d"))))),
+            UpdateNowSample(name: "failed-mismatch", install: pane(.failed(.manifestMismatch("sha256")))),
+            UpdateNowSample(name: "failed-notthecode", install: pane(.failed(.bundle(.notManifest("code"))))),
+            UpdateNowSample(name: "failed-stopped", install: pane(.failed(.stopped(tag: "v0.4.0")))),
+            UpdateNowSample(name: "failed-stopunreadable", install: pane(.failed(.stopUnreadable(.badSignature)))),
+            UpdateNowSample(name: "failed-didnotstart", install: pane(.failed(.didNotStart("it quit as it started", putBack: true)))),
+            UpdateNowSample(name: "failed-lost", install: pane(.failed(.didNotStart("it quit as it started", putBack: false)),
+                                                               keptAt: "/private/var/folders/xy/T/TemporaryItems/Sill previous copy ab12Cd/Sill.app")),
+            UpdateNowSample(name: "failed-gone", install: pane(.failed(.checkAfterSwap(.invalidSignature(-67054), putBack: false)))),
+            // Automatically update Sill (§15): the switch and every state it adds.
+            UpdateNowSample(name: "auto-off", install: pane(.idle)),
+            UpdateNowSample(name: "auto-on", install: pane(.idle, automatic: auto(on)), autoOn: true),
+            UpdateNowSample(name: "auto-coolingoff", install: pane(.idle, automatic: auto(on, waitUntil: now.addingTimeInterval(30 * 3600))), autoOn: true),
+            UpdateNowSample(name: "auto-downloading", install: pane(.downloading(received: 2_400_000, total: 5_920_002), mode: .automatic, automatic: auto(tried)), autoOn: true),
+            UpdateNowSample(name: "auto-waiting", install: pane(.waiting, mode: .automatic, automatic: auto(tried)), autoOn: true),
+            UpdateNowSample(name: "auto-failed", install: pane(.failed(.download("The network connection was lost.")), mode: .automatic, automatic: auto(tried)), autoOn: true),
+            UpdateNowSample(name: "auto-failed-twice", install: pane(.failed(.hashMismatch), mode: .automatic, automatic: auto(twice)), autoOn: true),
+            UpdateNowSample(name: "auto-notautomatic", install: pane(.failed(.notAutomatic("it was signed more than 120 days ago")), mode: .automatic, automatic: auto(tried)), autoOn: true),
+            UpdateNowSample(name: "auto-restored", install: pane(.failed(.didNotStart("it quit before it had run for long enough", putBack: true)), mode: .automatic, automatic: auto(tried)), autoOn: true),
+            UpdateNowSample(name: "auto-rollback", install: pane(.idle, automatic: auto(A.signedRelease(on, SillVersion("0.5")!))), autoOn: true),
+            UpdateNowSample(name: "auto-stopped", install: pane(.idle, automatic: auto(A.stopped(on, "v0.4.0"))), autoOn: true),
+            UpdateNowSample(name: "auto-updated", install: pane(.idle, offered: nil, automatic: auto(updated, running: "0.4.0", offered: nil)), autoOn: true),
+            UpdateNowSample(name: "auto-checkoff", install: pane(.idle),
+                            autoSwitch: A.switchState(available: true, canKeep: true, checkOn: false, refusal: nil, on: false), checkOn: false),
+            UpdateNowSample(name: "auto-nokeychain", install: pane(.idle),
+                            autoSwitch: A.switchState(available: true, canKeep: false, checkOn: true, refusal: nil, on: false)),
+            UpdateNowSample(name: "auto-refused", install: pane(.idle, refusal: .translocated, automatic: auto(on)),
+                            autoSwitch: A.switchState(available: true, canKeep: true, checkOn: true, refusal: .translocated, on: true), autoOn: true),
+            // The second security pass: Install Now's second look at GitHub (G1), and an item Sill couldn't read (A3).
+            UpdateNowSample(name: "auto-lookingagain", install: pane(.lookingAgain(devices: []), automatic: auto(tried)), autoOn: true),
+            UpdateNowSample(name: "auto-unreadable", install: pane(.idle),
+                            autoSwitch: A.switchState(available: true, canKeep: true, checkOn: true, refusal: nil, on: false, unreadable: true)),
+            // Use nightly builds (plan §16): the switch in a build with a nightly key, on and off, a nightly offered
+            // (with Automatically update Sill on: releases only, and with a release it would install meanwhile),
+            // Update Now downloading one, failed, and this Sill a nightly with the switch off. No sample has a nightly
+            // installing by itself: none can (option 4).
+            UpdateNowSample(name: "nightly-off", install: pane(.idle), nightlySwitch: nightlySwitch(on: false), nightlyOn: false),
+            UpdateNowSample(name: "nightly-offered", install: pane(.idle, offeredBuild: 1471, ownLine: true, version: v062),
+                            nightlySwitch: nightlySwitch(on: true), nightlyOn: true),
+            UpdateNowSample(name: "nightly-auto", install: pane(.idle, automatic: auto(nightlyOn, offered: v062, build: 1471), offeredBuild: 1471, ownLine: true, version: v062),
+                            autoOn: true, nightlySwitch: nightlySwitch(on: true), nightlyOn: true),
+            UpdateNowSample(name: "nightly-auto-release", install: pane(.idle, automatic: auto(nightlyOn, offered: v062, build: 1471,
+                                                                                                release: (version: v04, tag: "v0.4", waitUntil: nil)),
+                                                                        offeredBuild: 1471, ownLine: true, version: v062),
+                            autoOn: true, nightlySwitch: nightlySwitch(on: true), nightlyOn: true),
+            UpdateNowSample(name: "nightly-downloading", install: pane(.downloading(received: 2_400_000, total: 6_210_000),
+                                                                       automatic: auto(nightlyOn, offered: v062, build: 1471), offeredBuild: 1471, version: v062),
+                            autoOn: true, nightlySwitch: nightlySwitch(on: true), nightlyOn: true),
+            UpdateNowSample(name: "nightly-failed-key", install: pane(.failed(.manifest(.badSignature)), offeredBuild: 1471, version: v062),
+                            nightlySwitch: nightlySwitch(on: true), nightlyOn: true),
+            UpdateNowSample(name: "nightly-running-off", install: pane(.idle, offered: nil),
+                            nightlySwitch: A.nightlySwitch(available: true, keyCompiled: true, canKeep: true, on: false, runningNightly: (SillVersion("0.6.3")!, 1520)),
+                            nightlyOn: false),
+        ].map { var s = $0; if s.autoSwitch == switchOn, s.autoOn { s.autoSwitch = A.switchState(available: true, canKeep: true, checkOn: s.checkOn, refusal: nil, on: true) }; return s }
+    }
 }
 
 // MARK: Remote access previews
@@ -849,6 +1228,66 @@ extension DebugHooks {
         var status: RemoteStatus
         var requirePairing = true
         var showPairingWindowToScreenSharing = false
+        var offConsoleView = false
+        var lockAfterSession = false
+        var lockSleepsDisplay = true
+        var lockOnlyAfterAway = false
+        var lockWait = HostConfig.LockWait.long
+        var privacyLock = PrivacyLockStatus()
+        var darkenScreen = false
+        var darkenOnlyAway = true
+        var darkenKeysLock = true
+        var darkenHidesPointer = true
+        var darkenWait = HostConfig.DarkenWait.short
+        var accessibility = true
+        var darkenCoversDrops = true
+        var darkenVoiceOverLocks = true
+        var lockNotAfterUnlockHere = true
+        var darkenSilencesSpeakers = false
+        var systemAudio = DarkenPolicy.Speakers.Access.notAsked
+    }
+
+    /// pane-devices-{darken,darkenany,darkenpass,darkennoaccessibility,darkenlong,darkenlock,darkendrops}: Darken this
+    /// Mac's screen on (docs/privacy-mode-plan.md, part 2) as it is (only while a device is away from home, a key or click
+    /// locking the Mac, VoiceOver locking it too, the pointer hidden, dark 5 seconds after the last device leaves and 30
+    /// after a dropped connection); whenever a device is connected; keys and clicks passing; without Accessibility (its
+    /// warning); dark 30 seconds after, the pointer shown; with Lock this Mac when the last device leaves on below it
+    /// (the footnote's lock, and Not if you unlocked it here meanwhile under it); and (run 9) the drop's switch, the
+    /// VoiceOver switch and the lock's off.
+    static func darkenSamples() -> [DevicesPaneSample] {
+        let status = RemoteStatus(homeDoor: .pairingRequired)
+        var lockOn = PrivacyLockStatus()
+        lockOn.on = true
+        return [
+            DevicesPaneSample(name: "darken", status: status, darkenScreen: true),
+            DevicesPaneSample(name: "darkenany", status: status, darkenScreen: true, darkenOnlyAway: false),
+            DevicesPaneSample(name: "darkenpass", status: status, darkenScreen: true, darkenKeysLock: false),
+            DevicesPaneSample(name: "darkennoaccessibility", status: status, darkenScreen: true, accessibility: false),
+            DevicesPaneSample(name: "darkenlong", status: status, darkenScreen: true, darkenHidesPointer: false, darkenWait: .long),
+            DevicesPaneSample(name: "darkenlock", status: status, lockAfterSession: true, privacyLock: lockOn, darkenScreen: true),
+            DevicesPaneSample(name: "darkendrops", status: status, lockAfterSession: true, privacyLock: lockOn, darkenScreen: true,
+                              darkenCoversDrops: false, darkenVoiceOverLocks: false, lockNotAfterUnlockHere: false),
+            // Run 9 (known defect 2): Silence this Mac's speakers too on and allowed, on and not allowed yet (its warning).
+            DevicesPaneSample(name: "darkenspeakers", status: status, darkenScreen: true, darkenSilencesSpeakers: true, systemAudio: .allowed),
+            DevicesPaneSample(name: "darkenspeakersnoaccess", status: status, darkenScreen: true, darkenSilencesSpeakers: true,
+                              systemAudio: .denied),
+        ]
+    }
+
+    /// pane-devices-{lock,lockaway,locknodisplay,lockfailed,lockshort}: Lock this Mac when the last device leaves on
+    /// (docs/privacy-mode-plan.md, part 1), as it is (its display off with the lock, every session counting, 30 seconds);
+    /// with its display left on and only after a device away from home; with this Mac's displays none a lock screen could
+    /// take a password at (#298); after a lock macOS did not let Sill make; Wait before locking at 5 seconds (2026-12-08:
+    /// the footnote says a drop's 30).
+    static func privacyLockSamples() -> [(name: String, status: PrivacyLockStatus, sleeps: Bool, onlyAway: Bool)] {
+        var on = PrivacyLockStatus()
+        on.on = true
+        var noDisplay = on
+        noDisplay.noDisplay = true
+        var failed = on
+        failed.failure = PrivacyPolicy.Words.unavailableReason
+        return [("lock", on, true, false), ("lockaway", on, false, true), ("locknodisplay", noDisplay, true, false),
+                ("lockfailed", failed, true, false), ("lockshort", on, true, false)]
     }
 
     /// pane-devices-{required,off,empty,screensharing,unavailable}: three devices, one paired over
@@ -872,6 +1311,12 @@ extension DebugHooks {
             DevicesPaneSample(name: "empty", status: RemoteStatus(homeDoor: .pairingRequired)),
             DevicesPaneSample(name: "screensharing", status: RemoteStatus(homeDoor: .pairingRequired),
                               showPairingWindowToScreenSharing: true),
+            DevicesPaneSample(name: "offconsoleview", status: RemoteStatus(homeDoor: .pairingRequired), offConsoleView: true),
+        ] + privacyLockSamples().map {
+            DevicesPaneSample(name: $0.name, status: RemoteStatus(homeDoor: .pairingRequired), lockAfterSession: true,
+                              lockSleepsDisplay: $0.sleeps, lockOnlyAfterAway: $0.onlyAway,
+                              lockWait: $0.name == "lockshort" ? .short : .long, privacyLock: $0.status)
+        } + darkenSamples() + [
             DevicesPaneSample(name: "unavailable",
                               status: RemoteStatus(identityProblem: keychainProblem,
                                                    homeDoor: .unavailable("Sill couldn’t use its key in the keychain (\(keychainProblem))"))),

@@ -28,7 +28,7 @@ import StreamProtocol
 /// remembers its arrangement apart from the window stage's).
 @MainActor
 final class DeviceDesktop {
-    static let productID: UInt32 = 0x0002, serialNum: UInt32 = 1
+    static let productID: UInt32 = DesktopDisplays.deviceDesktopProduct, serialNum: UInt32 = 1
 
     enum Failure: Error, CustomStringConvertible {
         case displayCreate(Error)

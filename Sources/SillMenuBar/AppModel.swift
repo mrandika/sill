@@ -15,6 +15,9 @@ final class AppModel {
     /// The update check (GitHub's releases feed): the menu's "Sill 0.4 Is Available…" and Settings ›
     /// General's section. Started once the host has started, or could not.
     let updates: UpdateChecker
+    /// Update Now: the one-click update of the release the check offers (docs/one-click-update-plan.md).
+    /// Not available without an update key compiled in (UpdateManifest.releaseKeys).
+    let updater: AppUpdater
     /// `--synthetic`: the Desktop streams a test pattern and the host stays off Bonjour, exactly
     /// as with the CLI's flag. No onboarding in this mode.
     let synthetic = CommandLine.arguments.contains("--synthetic")
@@ -84,9 +87,41 @@ final class AppModel {
         // is up (up to a second or more), and -SillSetAfter counts from launch. Before `start()`
         // the checker only records it.
         settings.onUpdateCheckChange = { [settings, updates] in updates.setAutomatic(settings.updateCheck) }
+        let updater = AppUpdater(bundled: Self.bundled, accessGroup: Self.entitledKeychainAccessGroup())
+        self.updater = updater
+        updater.offer = { [updates] in updates.offer }
+        // Automatically update Sill (docs/one-click-update-plan.md §15): the daily check's switch, a check's
+        // answer, the pairing window, and the host's hold on new sessions (none connected and none can be,
+        // or nothing installs by itself).
+        updater.checkOn = { [settings] in settings.updateCheck }
+        updates.onAnswered = { [weak updater] in updater?.checkAnswered() }
+        updater.latestRelease = { [updates] in updates.latest }
+
+        // A test feed or a test version (the check's -SillUpdateFeed, -SillUpdateVersion) is in use: Update
+        // Now is then unavailable rather than acting on what a test said.
+        let bundleVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        updater.checkerUsesTestValues = { [updates] in
+            updates.configuration.testFeed || updates.configuration.running != bundleVersion
+        }
         presentation = StatusText.present(snapshot: HostStatusSnapshot(),
                                           permissions: PermissionState(screenRecording: true, accessibility: true),
                                           startupError: nil, hasCoordinator: false)
+        // The devices an update would disconnect, each by its connection (two iPads of one name are two
+        // devices), named as the menu's card names it. The key is the connection's endpoint (a new
+        // connection has a new source port) with its object's identity, which alone can be reused once a
+        // connection is gone: a device that connects later is never taken for one the person agreed to.
+        // After an update the person started in Settings › General, the new Sill opens that window again.
+        updater.showUpdated = { [weak self] in self?.showSettings?(.general) }
+        updater.devices = { [weak self] in
+            (self?.coordinator?.status.snapshot.devices ?? []).map {
+                UpdateInstallPolicy.Device(key: "\($0.endpoint) \(String(describing: $0.id))", name: $0.name ?? "a device")
+            }
+        }
+        updater.pairing = { [weak self] in
+            if case .open? = self?.coordinator?.status.snapshot.remote?.pairing { return true }
+            return false
+        }
+        updater.hold = { [weak self] on in self?.coordinator?.holdNewSessions(on) ?? 0 }
     }
 
     static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev" }
@@ -112,9 +147,12 @@ final class AppModel {
                 settings.config.requirePairing = launchRequirePairing(remote)
                 // The window lists carry this Sill's version, when it has one (the bare binary's
                 // "dev" does not parse): later devices can tell which Mac to update.
+                // Sill.app keeps the guard for #380 (DisplayMakeGuard: Application Support and its defaults); the bare
+                // binary, a test host, only under SILL_TEST_MAKE_GUARD.
                 let c = try StreamCoordinator(config: settings.config, synthetic: synthetic, appKitLoop: true, remote: remote,
                                               homePairing: true, testHooks: !Self.bundled,
-                                              hostVersion: SillVersion(Self.version) != nil ? Self.version : nil)
+                                              hostVersion: SillVersion(Self.version) != nil ? Self.version : nil,
+                                              displayGuard: Self.bundled)
                 c.keepRunningOnListenerFailure()
                 coordinator = c
                 // One path from the controls to the host, synchronous: the host's target equals
@@ -141,9 +179,14 @@ final class AppModel {
                 // Off by default, and worth seeing in a log someone sends (issue #108).
                 if settings.showPairingWindowToScreenSharing { print(PairingWindowSharing.line(on: true)) }
                 onboardIfNeeded()
+                // This Sill's host is up: the copy an update replaced (kept until now so it could be put
+                // back) and anything else earlier updates left go. Not when the host could not start: the
+                // copy before may be the way back.
+                updater.afterHostUp()
             } catch {
                 startupError = "\(error)"
                 print("Sill couldn’t start: \(error)")
+                updater.hostDidNotStart()
             }
             // Never before the host is up, and also when it could not start: a newer Sill may be the fix.
             startUpdates()
@@ -158,6 +201,10 @@ final class AppModel {
             MainActor.assumeIsolated { self?.updates.systemDidWake() }
         }
         updates.start()
+        // An offer the last check stored, with the switch on: the rule decides at once (it never repeats an
+        // attempt within its own spacing, so a relaunch is no loop). With Use nightly builds on, the nightly is
+        // read first, only while the daily check is on.
+        updater.checkAnswered(atLaunch: true)
     }
 
     // MARK: Pairing and remote access
@@ -222,7 +269,7 @@ final class AppModel {
     /// without an embedded provisioning profile (every development and ad hoc build reads its own
     /// entitlement as nil, measured 2026-09-27), which is exactly the signal to use the legacy store.
     /// This reads only this process's own entitlements; it authenticates nothing about other apps.
-    private static func entitledKeychainAccessGroup() -> String? {
+    static func entitledKeychainAccessGroup() -> String? {
         guard let task = SecTaskCreateFromSelf(nil),
               let value = SecTaskCopyValueForEntitlement(task, "keychain-access-groups" as CFString, nil) else { return nil }
         if let groups = value as? [String], !groups.isEmpty {
@@ -365,7 +412,8 @@ final class AppModel {
         StatusText.present(snapshot: coordinator?.status.snapshot ?? HostStatusSnapshot(),
                            permissions: PermissionState(screenRecording: permissions.screenRecording,
                                                         accessibility: permissions.accessibility),
-                           startupError: startupError, hasCoordinator: coordinator != nil, now: Date())
+                           startupError: startupError, hasCoordinator: coordinator != nil, now: Date(),
+                           virtualDesktopOn: settings.config.virtualDesktop)
     }
 
     /// The older-device item ends 10 minutes after the connection it tells of, when nothing else
@@ -399,11 +447,16 @@ final class AppModel {
             print("Status: \(line)")
         }
         let snapshot = coordinator?.status.snapshot
-        holdAppNapOff(devices: snapshot?.devices.count ?? 0, remote: snapshot?.remoteDeviceCount ?? 0)
+        // The devices that said their screen, kept for the Virtual Desktop's custom sizes (Settings › Displays, part B).
+        settings.rememberDevices(snapshot?.virtualDesktop.devices ?? [])
+        holdAppNapOff(devices: snapshot?.devices.count ?? 0, remote: snapshot?.remoteDeviceCount ?? 0,
+                      files: snapshot?.fileTransfers ?? 0, lockWait: (snapshot?.privacyLock.pending ?? false) || (snapshot?.privacyDark ?? false))
+        // A device restarts the automatic update's quiet wait (it installs only once none has been connected for a while).
+        updater.devicesChanged(snapshot?.devices.count ?? 0)
         scheduleExpiry()
     }
 
-    private enum NapHold { case none, connected, remote }
+    private enum NapHold { case none, connected, remote, files, lockWait }
 
     /// App Nap would coalesce this windowless app's timers once it is in the background, among
     /// them the 30 ms link keepalive ticks that keep a device's Wi-Fi out of power save, and the
@@ -411,10 +464,19 @@ final class AppModel {
     /// latency-critical activity, which still lets the Mac sleep when idle: a device at home can
     /// wake it (Bonjour Sleep Proxy) or walk over. A device connected from away cannot, so while
     /// one is, the activity is `.userInitiated`, which also keeps the Mac from idle sleep (the
-    /// display may still sleep; docs/remote-access-plan.md §6.5). Switching ends one activity and
-    /// begins the other.
-    private func holdAppNapOff(devices: Int, remote: Int) {
-        let want: NapHold = remote > 0 ? .remote : (devices > 0 ? .connected : .none)
+    /// display may still sleep; docs/remote-access-plan.md §6.5). So too while a device's files are on
+    /// their way (`files`, docs/files-plan.md §7.1), at home too: an idle sleep would cut the transfer off.
+    /// With no device left, while Lock this Mac when the last device leaves waits (or confirms its lock), and while this Mac's screen
+    /// is still dark (Darken this Mac's screen's wait, or its hold for the lock:
+    /// `lockWait`), an
+    /// activity that only keeps App Nap off, so the waits' half-second ticks are not
+    /// coalesced into a late lock or a late light, nor the dark's once-a-second beats into a watchdog's false alarm
+    /// (PrivacyWatchdog); the Mac may still sleep when idle. Switching ends one activity and
+    /// begins
+    /// the other.
+    private func holdAppNapOff(devices: Int, remote: Int, files: Int = 0, lockWait: Bool) {
+        let want: NapHold = remote > 0 ? .remote : files > 0 ? .files
+            : (devices > 0 ? .connected : (lockWait ? .lockWait : .none))
         guard want != napHold else { return }
         if let activity = napActivity {
             ProcessInfo.processInfo.endActivity(activity)
@@ -425,9 +487,15 @@ final class AppModel {
         case .remote:
             napActivity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical],
                                                                 reason: "Sill is serving a device connected from away")
+        case .files:
+            napActivity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical],
+                                                                reason: "Sill is taking a device's files")
         case .connected:
             napActivity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
                                                                 reason: "Sill is serving a connected device")
+        case .lockWait:
+            napActivity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep],
+                                                                reason: "Sill locks this Mac, or lights its screen, shortly after the last device left")
         case .none:
             break
         }

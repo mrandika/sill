@@ -4,7 +4,7 @@ import Foundation
 public enum StreamSource: Codable, Hashable {
     case none
     case window(UInt32)   // CGWindowID, stable for the life of the window
-    case desktop          // the Mac's main display
+    case desktop          // one of the Mac's displays: the main one unless a device stepped to another (kind 47)
 }
 
 /// One on-screen Mac window, as the client sees it. WindowList order is stable: first seen first.
@@ -53,9 +53,13 @@ public struct WindowList: Codable {
     /// 2026-09-27, to which a device sends no kind 28. A later generation of gestures says 2 and
     /// goes only to a host that says so.
     public var gestures: Int?
-    /// Whether this host takes a two-finger pinch as `InputEvent.magnify` (`Magnify.generation`, 1).
-    /// Nil from every host before it: a device sends it none, and zooms nothing on that Mac.
-    public var magnify: Int?
+    /// Whether this host takes a two-finger pinch and turn as the Mac's own trackpad gestures
+    /// (`InputEvent.magnify` and `InputEvent.rotate`, PinchGestures): 1 (`Pinch.generation`) takes both.
+    /// Nil from every host before it: a device sends it neither, and its pinch zooms the picture there
+    /// whatever its Pinch says. Not kind 28's four-finger `pinch` (TrackpadGesture), which `gestures`
+    /// covers. A later generation says 2 and goes only to a host that says so. Set after the initializer,
+    /// as `keyRepeat`.
+    public var pinch: Int?
     /// What this host takes and sends of the clipboard (kind 32, Clipboard.swift): 1 is text
     /// (`ClipboardPolicy.generation`). Nil from every host before 2026-10-14, and from one whose Share
     /// clipboard with devices is off: a device sends no kind 32 to either. A later generation
@@ -63,10 +67,7 @@ public struct WindowList: Codable {
     /// pull request #66's `Bool` (never released) does not decode here and becomes an Int as it
     /// rebases.
     public var clipboard: Int?
-    /// True: this host takes files dropped on its windows (kinds 34 and 35, FileChunk and FileDrop).
-    /// Nil from hosts before file drops, and from synthetic test hosts.
-    public var fileDrop: Bool?
-    /// What this host takes of the device's microphone (kind 45, MicrophoneMessage): 1 is 48 kHz
+    /// What this host takes of the device's microphone (kind 48, MicrophoneMessage): 1 is 48 kHz
     /// mono PCM16 / AAC-ELD. Nil from hosts before microphone support or synthetic test hosts.
     public var microphone: Int?
     /// What this host takes of the device's camera (kind 46, CameraMessage): 1 is JPEG / HEVC frames.
@@ -77,9 +78,38 @@ public struct WindowList: Codable {
     /// the key's down again with the autorepeat flag. Nil from every host before 2026-10-29: a device then
     /// types a hardware keyboard's characters through iPadOS's text system, as it always did (iPadOS
     /// repeats Delete and Space itself; sent as keys, a Mac that repeats none would type each once), and
-    /// sends them as keys only to a host that says so (the device's KeyTyping). Set after the initializer,
-    /// whose parameters stay as they were: `list.keyRepeat = KeyRepeat.generation`.
+    /// sends them as keys only to a host that says so (the device's KeyTyping). 2 (from 2026-11-29): as 1,
+    /// and the ISO keyboards' two extra keys are keys this host has (ISOKeys), so a device sends ⌥ with one
+    /// of them as a key only to a host that says 2 or more; an older device reads 2 as 1. Set after the
+    /// initializer, whose parameters stay as they were: `list.keyRepeat = KeyRepeat.generation`.
     public var keyRepeat: Int?
+    /// What this host does when a device records the stream (#284, docs/recording-plan.md): 1 is its menu
+    /// and its log saying that the device is recording, from the device's `ClientStats.recording`
+    /// (`RecordingNotice.generation`). In every list, a locked Mac's too. Nil from every host before it,
+    /// whose menu says nothing: a device records anyway, and its Settings say that Mac won't show it. Set
+    /// after the initializer, as `keyRepeat`.
+    public var recordings: Int?
+    /// How many stops the Desktop has (DesktopDisplays: the Mac's displays, never Sill's own nor macOS's
+    /// stand-in, one per mirror set), 2 or more, and which of them it shows, or comes back to while a
+    /// window streams, counting from 1 in the cycle's order: 1 is the main display, then each display to
+    /// its right as they sit, wrapping round (issue #91, docs/virtual-desktop-plan.md §1). A device's
+    /// Desktop button then reads "Desktop 2", with a dot per stop while the Desktop streams, and a tap
+    /// then sends kind 47 for the next. Left out with one stop, while the Mac is locked or another user
+    /// is on its screen, and by every host before this, to which a device sends no kind 47. Set after the
+    /// initializer, as `keyRepeat`.
+    public var desktopDisplays: Int?
+    public var desktopDisplay: Int?
+    /// Each stop's name in that order (NSScreen's, "DELL U2723QE"; empty when it has none), for
+    /// VoiceOver's value ("Display 2 of 3, DELL U2723QE") and, later, a list to choose from (PR #296's).
+    /// With `desktopDisplays` only.
+    public var desktopDisplayNames: [String]?
+    /// The Virtual Desktop's stop number among `desktopDisplays` while it is in the cycle (phase 2b of
+    /// docs/virtual-desktop-plan.md as revised 2026-11-18): the last stop, after the Mac's screens, while its switch is on
+    /// and this Mac can make it, listed before its display exists. A device's Desktop button shows `rectangle.dashed` and
+    /// "Virtual" on it, and VoiceOver "Virtual Desktop, 3 of 3". With `desktopDisplays` only, so never while the Mac is
+    /// locked or another user is on its screen; left out by every host before 2b, and an older device skips it (it shows
+    /// "Desktop 3", with its name from `desktopDisplayNames`). Set after the initializer, as `keyRepeat`.
+    public var desktopVirtual: Int?
     /// This Mac shows nothing of itself to devices (the host's LockPolicy, docs/locked-mac-plan.md): its
     /// screen is locked, or another user, the login window or nobody is on its console. True, with no
     /// windows and no `clipboard` in the list, while the host streams a placeholder (a black frame) and
@@ -91,12 +121,35 @@ public struct WindowList: Codable {
     /// login window, or none), left out while its own screen is locked. A device words its cover by it:
     /// nothing typed reaches the Mac then (`LockedMac.Why`).
     public var offConsole: Bool?
+    /// With `locked` and `offConsole`: true while the Mac shows this session anyway, its user's switch Show
+    /// this account while another user is on the screen on (docs/off-console-plan.md, issue #316): the list
+    /// has its windows, the Mac streams this session's own desktop or a window picked, to look at, and nothing
+    /// a device sends acts on it. Sent only to a device whose hello said it shows it (`Hello.offConsoleView`),
+    /// left out otherwise and by every host before. A device keeps the picture, covers nothing and says what it
+    /// is (`LockedMac.viewLine`).
+    public var offConsoleView: Bool?
+    /// What this host does with files (kinds 34 and 49, Files.swift; docs/files-plan.md): 0, it has them but
+    /// its Share files with devices is off; 1, it takes files from a paired device (`FilePolicy.takes`); 2,
+    /// and gives files to one (`FilePolicy.gives`: the Open panel, the menu). A device offers files only to a
+    /// host that says 1 or more, and asks for its files only at 2. Left out by every host before, by a host
+    /// without an identity (the CLI's plain door, where no device can pair), and while the Mac is locked or
+    /// another user is on its screen (LockPolicy.list, as `clipboard`). An Int, as `clipboard`: #66's and
+    /// #189's `fileDrop: Bool?` is not used. Set after the initializer, as `keyRepeat`.
+    public var files: Int?
+
+    /// Whether this host takes an Apple Pencil as a pen (kind 45, Pen.swift): 1 is `PenInput`'s six
+    /// phases, posted with a tablet pen's pressure and tilt. Nil from every host before
+    /// 2026-10-13, to which a device sends the Pencil as kind 8, the mouse. A later generation says
+    /// 2 and goes only to a host that says so.
+    public var pencil: Int?
 
     public init(macName: String, windows: [WindowInfo], active: StreamSource, launchID: String? = nil,
-                hostVersion: String? = nil, protocol: Int? = nil, gestures: Int? = nil, clipboard: Int? = nil) {
+                hostVersion: String? = nil, protocol: Int? = nil, gestures: Int? = nil, clipboard: Int? = nil,
+                pencil: Int? = nil) {
         self.macName = macName; self.windows = windows; self.active = active; self.launchID = launchID
         self.hostVersion = hostVersion; self.protocol = `protocol`; self.gestures = gestures
         self.clipboard = clipboard
+        self.pencil = pencil
     }
 }
 
@@ -137,6 +190,37 @@ public enum LockedMac {
 
     /// How long "Unlocking…" waits for the picture at most before it goes anyway.
     public static let unlockingTimeout: Double = 4
+
+    // MARK: The off-console view (docs/off-console-plan.md)
+
+    /// What this device says in its hello (`Hello.offConsoleView`): it shows a Mac's off-console view.
+    public static let viewGeneration = 1
+
+    /// Whether `list` is the off-console view's: this session's own desktop and windows, to look at.
+    public static func view(_ list: WindowList) -> Bool {
+        list.locked == true && list.offConsole == true && list.offConsoleView == true
+    }
+
+    /// Whether the stream is covered (and its picture cleared once, as it comes): only for a Mac off console
+    /// that shows nothing of itself; the off-console view's picture is live.
+    public static func covers(_ why: Why?, view: Bool) -> Bool { why == .otherUser && !view }
+
+    /// The cover after a window list, the off-console view's included: none for it (its picture is live),
+    /// else as `shade(_:list:)`.
+    public static func shade(_ was: Shade?, list why: Why?, view: Bool) -> Shade? {
+        if view, why == .otherUser { return nil }
+        return shade(was, list: why)
+    }
+
+    /// The line over the stream while the off-console view lasts (where the link's line goes), three lines at
+    /// most; VoiceOver hears it once as it comes.
+    public static let viewLine = "Your account’s own desktop, not this Mac’s screen. Taps and keys reach it once your account is back on the screen."
+
+    /// The Settings panel's header and the Apps drawer, above its open apps, in the off-console view.
+    public static let viewPanelLine = "Another user is on this Mac’s screen. You’re seeing your account’s own desktop and windows, not the screen. Taps, keys and opening apps wait until your account is back on it."
+
+    /// What VoiceOver hears after a dimmed Aa's name and value in the off-console view (no window is sized).
+    public static let viewTextScaleHint = "Available once your account is back on this Mac’s screen."
 
     /// The Apps drawer's and the Settings panel's line, where the Mac's windows would be. Another user's
     /// is the cover's title and line together, in Noah's words (2026-11-02), with no Mac's name in them.
