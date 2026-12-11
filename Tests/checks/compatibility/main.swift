@@ -368,8 +368,20 @@ check(decodedOld != nil && decodedOld?.pencil == nil, "an older host's list deco
 check(Wire.decode(WindowList.self, from: Wire.encode(withPencil))?.pencil == 1 && Wire.decode(WindowList.self, from: Wire.encode(withPencil))?.gestures == 1,
       "pencil round-trips, beside gestures")
 check(StreamMessageKind.pen.rawValue == 45 && StreamMessageKind(rawValue: 45) == .pen, "kind 45 is pen")
-check(StreamMessageKind(rawValue: 46) == .camera && StreamMessageKind(rawValue: 48) == .microphone && StreamMessageKind(rawValue: 51) == nil,
-      "46 and 48 this fork's camera and microphone, on the numbers upstream holds for them; 51 not this build's; 49 is files' (set-070-b)")
+check(StreamMessageKind(rawValue: 46) == .camera && StreamMessageKind(rawValue: 48) == .microphone && StreamMessageKind(rawValue: 52) == nil,
+      "46 and 48 this fork's camera and microphone, on the numbers upstream holds for them; 52 not this build's; 49 is files' (set-070-b)")
+check(StreamMessageKind.unlockTyping.rawValue == 51 && StreamMessageKind(rawValue: 51) == .unlockTyping, "kind 51 is unlockTyping")
+// The window list's `unlockTyping` (UnlockTyping): left out when nil, round-trips, and an older host's list
+// decodes without it.
+var unlockList = WindowList(macName: "M", windows: [], active: .none)
+check(!json(unlockList).contains("unlockTyping") && Wire.decode(WindowList.self, from: Wire.encode(unlockList))?.unlockTyping == nil,
+      "a list without unlockTyping leaves the key out")
+unlockList.unlockTyping = 1
+check(Wire.decode(WindowList.self, from: Wire.encode(unlockList))?.unlockTyping == 1, "unlockTyping round-trips")
+check(Wire.decode(UnlockRequest.self, from: Wire.encode(UnlockRequest(password: "pässwörd ✓", token: 7))) == UnlockRequest(password: "pässwörd ✓", token: 7),
+      "an UnlockRequest round-trips")
+check(Wire.decode(UnlockAnswer.self, from: Data(#"{"token":3,"result":"someday"}"#.utf8))?.known == nil,
+      "an answer this build does not know decodes, as no known result (refused, to a device)")
 let penMessage = StreamMessage(kind: .pen, timestamp: 1, isKeyframe: false, payload: Wire.encode(penMove)).serialized()
 check(StreamMessage.parseHeader(penMessage)?.kind == .pen, "the pen's header parses")
 check(penMessage.first == 45 && penMessage.count == StreamMessage.headerLength + Wire.encode(penMove).count, "kind 45 first, one header, then the JSON")

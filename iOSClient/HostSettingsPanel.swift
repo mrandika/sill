@@ -1286,7 +1286,8 @@ struct HostSettingsPanel: View {
             Rows {
                 UnlockPasswordRow(client: client, macID: macID, mac: mac)
             }
-            Footnote(text: UnlockPolicy.Copy.footnote(mac: mac, method: UnlockPasswordStore.method()))
+            Footnote(text: UnlockPolicy.Copy.footnote(mac: mac, method: UnlockPasswordStore.method(),
+                                                      hostTypes: UnlockPolicy.hostTypes(client.hostUnlockTyping)))
         }
         if (client.hostMicrophone ?? 0) >= MicrophoneCodec.generation {
             Rows {
